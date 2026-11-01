@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "MiniCareUI", dependencies: ["MiniCareCore"]),
         .executableTarget(name: "MiniCarePrivilegedHelper", dependencies: ["CNativeSensors"], exclude: ["Info.plist", "launchd.plist"], linkerSettings: [
             .linkedFramework("IOKit"), .linkedFramework("Security"),
-            .unsafeFlags(["-sectcreate", "__TEXT", "__info_plist", "Sources/MiniCarePrivilegedHelper/Info.plist", "-sectcreate", "__TEXT", "__launchd_plist", "Sources/MiniCarePrivilegedHelper/launchd.plist"])
+            .unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", "Sources/MiniCarePrivilegedHelper/Info.plist", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__launchd_plist", "-Xlinker", "Sources/MiniCarePrivilegedHelper/launchd.plist"])
         ]),
         .systemLibrary(name: "CSQLite"),
         .systemLibrary(name: "CArchive"),
