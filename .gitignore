@@ -1,0 +1,57 @@
+.build/
+build/
+.DS_Store
+integrations/tinycast-tools/dist/
+integrations/tinycast-tools/build/
+
+# Local settings, machine snapshots, and migration backups
+.local/
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+docs/tinycast-backup-*/
+design-demos/
+experiments/
+design-qa.md
+Tinycast功能完善说明.md
+Tinycast快捷键说明.md
+docs/tool-integration/PARITY.md
+local-paths.json
+
+# Credentials and signing material (never commit private keys)
+**/.ssh/
+**/.aws/
+**/.dsh/
+**/credentials/
+**/secrets/
+*credentials*.json
+*credentials*.yaml
+*credentials*.yml
+auth-token
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.keychain
+*.keychain-db
+id_rsa*
+id_ed25519*
+
+# Editor state and generated files
+.idea/
+.vscode/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+node_modules/
+__pycache__/
+*.py[cod]
+*.log
+*.dSYM/
+
+# Vendored source is published without its local build output
+vendor/7zip/CPP/7zip/Bundles/Alone2/b/
