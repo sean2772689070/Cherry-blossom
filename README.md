@@ -21,14 +21,14 @@
 
 公开安装包采用 ad-hoc 签名，未进行 Developer ID 签名或公证。风扇写入和需权限助手的缓存回收不可用；常规监控与文件分析不依赖权限助手。首次打开可能需要按 macOS 的安全提示处理，登录项与 Finder 扩展仍需系统批准。
 
-推送版本标签会自动运行隐私检查、测试、构建、签名校验和打包，全部通过后创建对应 Release：
+推送版本标签会自动运行测试、构建、签名校验和打包，全部通过后创建对应 Release：
 
 ```sh
 git tag v0.12.1
 git push origin v0.12.1
 ```
 
-标签格式为 `vX.Y.Z`，也支持 `vX.Y.Z-rc.1` 等预发布标签。应用及组件版本从标签同步生成。Actions 中的 `Build and publish Release` 也可手动选择已有标签重试；已有 Release 的安装包不会被自动覆盖。流水线不需要上传个人签名私钥。
+标签格式为 `vX.Y.Z`，也支持 `vX.Y.Z-rc.1` 等预发布标签。应用及组件版本从标签同步生成。Actions 中的 `Build and publish Release` 也可手动选择已有标签重试；已有 Release 的安装包不会被自动覆盖。
 
 ## 构建与测试
 
@@ -46,13 +46,13 @@ open "build/Cherry blossom.app"
 
 `vendor/7zip` 随仓库提供对应源码及许可，打包时构建 Apple Silicon 编解码组件。签名身份可通过 `MINICARE_SIGN_IDENTITY` 指定。
 
-当前权限助手的信任要求仍绑定既有应用标识和证书指纹；仓库不包含证书私钥。其他开发者使用自己的证书时，需要同步调整 `Sources/MiniCarePrivilegedHelper/Info.plist`、`Sources/MiniCarePrivilegedHelper/main.c` 和 `scripts/build-app.sh` 中的信任要求，并重新构建。仅设置签名身份不会自动完成这一步。当前打包方式用于本地开发，未提供 Developer ID 公证分发包。
+使用自定义签名证书时，需要同步调整 `Sources/MiniCarePrivilegedHelper/Info.plist`、`Sources/MiniCarePrivilegedHelper/main.c` 和 `scripts/build-app.sh` 中的信任要求，并重新构建。仅设置签名身份不会自动完成这一步。当前打包方式用于本地开发，未提供 Developer ID 公证分发包。
 
 本地更新使用 `zsh scripts/install-local.sh`。脚本先验证暂存应用，再备份旧版、撤销旧组件登记、替换并重新登记；`CHERRY_INSTALL_DIRECTORY` 可指定安装目录。
 
 ## 本机路径配置
 
-个人磁盘名、项目目录和迁移目录不写入源码。需要时将 [配置示例](config/local-paths.example.json) 复制到：
+可通过本机路径配置指定扫描位置和迁移目录。需要时将 [配置示例](config/local-paths.example.json) 复制到：
 
 ```text
 ~/Library/Application Support/MiniCare/local-paths.json
@@ -64,7 +64,7 @@ open "build/Cherry blossom.app"
 - `externalCodePath`：空间分析页的代码目录快捷入口；目录存在时显示。
 - `storageMigrationPath`：已确认的用户数据迁移根目录。仅接受该根目录下与原用户目录相同的相对路径，不跟随任意符号链接。未配置或配置无效时停用迁移路径支持。
 
-这些字段均可省略。普通已挂载外接盘的容量显示和应用发现不依赖此文件。该配置只保存在本机，不应提交。
+这些字段均可省略。普通已挂载外接盘的容量显示和应用发现不依赖此文件。
 
 ## 数据与操作边界
 
@@ -82,19 +82,4 @@ open "build/Cherry blossom.app"
 - [风扇控制设计](docs/FAN-CONTROL-DESIGN.md)
 - [全功能优化实施索引](docs/COMPREHENSIVE-IMPLEMENTATION-20261029.md)
 
-历史性能数字只代表对应测试条件下的测量，不是所有设备或负载的保证。个人验收截图、机器快照、偏好备份和本地构建报告不随公开仓库上传。
-
-## 公开仓库的隐私检查
-
-`.gitignore` 排除本地配置、密钥、个人备份、截图记录和构建产物。首次发布使用 GitHub 隐私邮箱；后续提交也应使用自己的 GitHub 隐私邮箱。
-
-仓库提供提交检查：
-
-```sh
-git config --local core.hooksPath .githooks
-python3 scripts/check-publication.py --tracked
-```
-
-检查会阻止已知个人路径、凭据格式和不应发布的文件进入提交；GitHub Actions 同样检查已跟踪文件。自动扫描有识别范围限制，加入新的配置或截图前仍需核对内容。
-
-第三方组件许可保留在 `vendor/7zip/DOC/` 与 `vendor/tool-references/`，打包脚本将所需许可复制到应用包。
+历史性能数字只代表对应测试条件下的测量，不是所有设备或负载的保证。

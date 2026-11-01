@@ -85,7 +85,6 @@ jobs:
 
           **权限助手限制：本版无法安装或连接原签名权限助手，风扇写入和需提权的缓存回收不可用。** 监控、只读传感器、文件分析等常规功能不依赖该助手。登录项与 Finder 扩展仍需系统批准，支持状态以应用内检查为准。
 
-          不包含个人设置、密钥、磁盘配置或本机备份。对应源码随版本标签提供；第三方组件许可包含在应用包中。
           NOTES
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo 'This version already has a Release. Existing assets were preserved.' >&2
