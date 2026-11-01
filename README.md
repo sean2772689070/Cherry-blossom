@@ -15,6 +15,21 @@
 
 监控、前台和后台工具分离，扫描按需运行。硬件信息以系统实际提供的读数为准，不支持的传感器显示不可用。
 
+## 下载与自动发布
+
+安装包见 [Releases](https://github.com/sean2772689070/Cherry-blossom/releases)。当前提供 Apple Silicon（arm64）ZIP 和 SHA-256 校验文件；最低 macOS 14。
+
+公开安装包采用 ad-hoc 签名，未进行 Developer ID 签名或公证。风扇写入和需权限助手的缓存回收不可用；常规监控与文件分析不依赖权限助手。首次打开可能需要按 macOS 的安全提示处理，登录项与 Finder 扩展仍需系统批准。
+
+推送版本标签会自动运行隐私检查、测试、构建、签名校验和打包，全部通过后创建对应 Release：
+
+```sh
+git tag v0.12.1
+git push origin v0.12.1
+```
+
+标签格式为 `vX.Y.Z`，也支持 `vX.Y.Z-rc.1` 等预发布标签。应用及组件版本从标签同步生成。Actions 中的 `Build and publish Release` 也可手动选择已有标签重试；已有 Release 的安装包不会被自动覆盖。流水线不需要上传个人签名私钥。
+
 ## 构建与测试
 
 ```sh

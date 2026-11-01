@@ -1,6 +1,15 @@
 #!/bin/zsh
 set -euo pipefail
 cd "${0:A:h:h}"
+export CHERRY_VERSION="${CHERRY_VERSION:-0.12.0}"
+export CHERRY_BUILD_NUMBER="${CHERRY_BUILD_NUMBER:-40}"
+python3 - <<'PYVERSION'
+import os, re
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", os.environ['CHERRY_VERSION']):
+    raise SystemExit('CHERRY_VERSION must have the form X.Y.Z')
+if not re.fullmatch(r"[0-9]+", os.environ['CHERRY_BUILD_NUMBER']):
+    raise SystemExit('CHERRY_BUILD_NUMBER must be numeric')
+PYVERSION
 swift build -c release
 codec_source="vendor/7zip/CPP/7zip/Bundles/Alone2"
 if [[ ! -x "$codec_source/b/m_arm64/7zz" ]]; then
@@ -77,6 +86,17 @@ cat > "$panel/Contents/Info.plist" <<'PLIST'
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
+# Keep version metadata consistent across the application and its components.
+python3 - "$app" "$monitor" "$panel" <<'PYVERSION'
+import os, plistlib, sys
+from pathlib import Path
+for bundle in sys.argv[1:]:
+    target = Path(bundle) / 'Contents/Info.plist'
+    info = plistlib.loads(target.read_bytes())
+    info['CFBundleShortVersionString'] = os.environ['CHERRY_VERSION']
+    info['CFBundleVersion'] = os.environ['CHERRY_BUILD_NUMBER']
+    target.write_bytes(plistlib.dumps(info))
+PYVERSION
 # Every bundle owns a real icon and declares the complete filename. A new
 # resource name also avoids reusing the previous icon's system cache entry.
 for icon_bundle in "$app" "$panel" "$monitor"; do
@@ -112,6 +132,9 @@ python3 - "$agent/Contents/Info.plist" <<'PYAGENT'
 import plistlib,sys
 info={'CFBundleName':'Cherry blossom 工具','CFBundleDisplayName':'Cherry blossom 工具','CFBundleIdentifier':'local.sean.MiniCare.tools','CFBundleExecutable':'CherryAgent','CFBundlePackageType':'APPL','CFBundleShortVersionString':'0.10.0','CFBundleVersion':'37','LSUIElement':True,'LSMinimumSystemVersion':'14.0','NSPrincipalClass':'NSApplication'}
 host=__import__('pathlib').Path(sys.argv[1]).parents[3]/'Info.plist'
+host_info=plistlib.loads(host.read_bytes())
+info['CFBundleShortVersionString']=host_info['CFBundleShortVersionString']
+info['CFBundleVersion']=host_info['CFBundleVersion']
 info['CFBundleURLTypes']=[{'CFBundleURLName':'Cherry background tools','CFBundleURLSchemes':['cherry-tools','cherry-blossom']}]
 info['CFBundleDocumentTypes']=plistlib.loads(host.read_bytes()).get('CFBundleDocumentTypes',[])
 with open(sys.argv[1],'wb') as f:plistlib.dump(info,f)

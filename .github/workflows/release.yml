@@ -1,0 +1,98 @@
+name: Build and publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to build, e.g. v0.12.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      MINICARE_SIGN_IDENTITY: '-'
+      CHERRY_BUILD_NUMBER: ${{ github.run_number }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag and privacy
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]
+          test "$(git rev-list -n 1 "refs/tags/$RELEASE_TAG")" = "$(git rev-parse HEAD)"
+          test "$(uname -m)" = arm64
+          python3 scripts/check-publication.py --tracked
+          swift --version
+          xcodebuild -version
+      - name: Run tests
+        run: swift test -c release
+      - name: Build, verify signatures, and package
+        run: zsh scripts/package-release.sh "$RELEASE_TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: build/releases/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: release-assets
+      - name: Verify archive checksums
+        working-directory: release-assets
+        run: sha256sum --check -- *.sha256
+      - name: Publish versioned Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          原生 macOS 系统监控与维护工具，适用于 Apple Silicon（arm64），最低 macOS 14。
+
+          下载 `Cherry-blossom-*-macOS-arm64.zip`，解压后将 `Cherry blossom.app` 放到“应用程序”目录。`.sha256` 文件用于核对下载完整性。
+
+          本版由 GitHub Actions 自动构建，采用 ad-hoc 签名，未进行 Apple Developer ID 签名或公证。macOS 可能阻止首次打开；核实下载来源后，可按系统提示在“隐私与安全性”中处理。
+
+          **权限助手限制：本版无法安装或连接原签名权限助手，风扇写入和需提权的缓存回收不可用。** 监控、只读传感器、文件分析等常规功能不依赖该助手。登录项与 Finder 扩展仍需系统批准，支持状态以应用内检查为准。
+
+          不包含个人设置、密钥、磁盘配置或本机备份。对应源码随版本标签提供；第三方组件许可包含在应用包中。
+          NOTES
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo 'This version already has a Release. Existing assets were preserved.' >&2
+            exit 1
+          fi
+          options=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" release-assets/* \
+            --verify-tag --title "Cherry blossom $RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" "${options[@]}"
