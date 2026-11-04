@@ -1,5 +1,7 @@
 # 0.11.0 全功能修改与验收索引
 
+> 历史记录：2026-11-01 已移除外部工具集成，本文相关旧描述不再代表当前功能。当前行为见 README 与 OPTIMIZATION-20261101.md。
+
 本轮对应 `FULL-PRODUCT-PERFORMANCE-RUST-REVIEW-20261029.md` 的 30 类功能。正式产品继续使用 Swift / AppKit / SwiftUI / C、SQLite、系统 Vision 和现有归档引擎，**不引入 Rust**。原 Rust 试验已从维护源码目录移出，备份保留在本轮 verification 目录；原评估报告作为历史依据保留。
 
 ## 本轮修改覆盖

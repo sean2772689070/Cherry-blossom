@@ -10,13 +10,16 @@ import MiniCareCore
             && application.bundleURL?.path.hasPrefix("/System/Library/") != true
             && application.activationPolicy != .prohibited
     }
-    public static var quittablePaths: Set<String> {
-        Set(NSWorkspace.shared.runningApplications.filter(mayQuit).compactMap { $0.bundleURL?.resolvingSymlinksInPath().path })
+    public static var quittableProcessIDs: Set<Int32> {
+        // The sampled groups already contain their PIDs. Avoid filesystem path
+        // resolution in every SwiftUI render; the action revalidates paths below.
+        Set(NSWorkspace.shared.runningApplications.filter(mayQuit).map(\.processIdentifier))
     }
     public static func applications(for group: ProcessGroup) -> [NSRunningApplication] {
         guard group.path.hasSuffix(".app") else { return [] }
+        let resolvedPath = URL(fileURLWithPath: group.path).resolvingSymlinksInPath().path
         return NSWorkspace.shared.runningApplications.filter {
-            $0.bundleURL?.resolvingSymlinksInPath().path == URL(fileURLWithPath: group.path).resolvingSymlinksInPath().path
+            $0.bundleURL?.resolvingSymlinksInPath().path == resolvedPath
                 && mayQuit($0)
         }
     }

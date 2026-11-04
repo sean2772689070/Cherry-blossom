@@ -20,6 +20,7 @@ struct FanControlPage: View {
     @State private var refreshing = false
     var body: some View {
         PageHeading(title: "风扇与散热", subtitle: "按最热 CPU 热区调速，自定义目标最高 4200 RPM。")
+        CareNotice(message: $message)
         Card(title: "当前控制状态") {
             LabeledContent("已保存方案", value: saved.title)
             LabeledContent("实际控制者", value: helperOnline ? actual?.controller ?? "状态不可用" : "助手未连接，等待系统保护")
@@ -30,7 +31,7 @@ struct FanControlPage: View {
                 Text(actual.reasonText + (actual.event.map { " · " + $0.formatted(date: .omitted, time: .standard) } ?? "")).font(.caption).foregroundStyle(.secondary)
                 if actual.version < 9 {
                     Text("权限助手需要更新，新算法与 4200 RPM 上限尚未启用。").foregroundStyle(.orange)
-                    Button("更新 / 授权助手") { install() }.disabled(busy)
+                    Button("更新 / 授权助手") { install() }.disabled(busy || !HelperInstaller.installationSupported)
                 }
             }
             if let fallback = runtime.lastFallback {
@@ -51,18 +52,19 @@ struct FanControlPage: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if !helperOnline {
+                if !helperOnline && HelperInstaller.installationSupported {
                     Button("安装 / 授权助手") { install() }.buttonStyle(.borderedProminent).disabled(busy)
                     Button("系统授权设置") { SMAppService.openSystemSettingsLoginItems() }
                 }
             }
+            if !HelperInstaller.installationSupported { Text(HelperInstaller.unavailableReason).font(.callout).foregroundStyle(.secondary) }
         }
         Card(title: "风扇控制方案") {
             Picker("控制方式", selection: $preferences.mode) {
                 Text("系统自动").tag("auto")
                 Text("固定转速").tag("fixed")
                 Text("按温度调速").tag("curve")
-            }.pickerStyle(.segmented).disabled(busy)
+            }.pickerStyle(.segmented).disabled(busy || !HelperInstaller.installationSupported)
             if preferences.mode == "fixed" {
                 HStack {
                     Text("目标转速")
@@ -107,7 +109,7 @@ struct FanControlPage: View {
         }
         Card(title: "采样与保护") {
             DisclosureGroup("查看硬件与保护详情") {
-            Text("本机只有一只风扇。目标转速与实际转速不同步时，先等待风扇稳定，再比较 F0Tg 与 F0Ac。CPU 温度使用已知热区原始值，不将某个平均值当成整机最高温度。")
+            Text("风扇数量以硬件报告为准，未知机型只读。目标与实际转速不同步时，请等待风扇稳定后比较。CPU 温度使用已知热区原始值，不将平均值当作整机最高温度。")
             Text("彻底退出管家、睡眠、权限助手正常停止或失去监控心跳超过 15 秒时，恢复系统自动。强制结束权限助手可能绕过恢复逻辑；需要时点“立即恢复系统自动”。")
                 .foregroundStyle(.secondary)
             }
@@ -119,7 +121,6 @@ struct FanControlPage: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await refreshHelper() } }
-        .alert("风扇控制", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("知道了") { message = nil } } message: { Text(message ?? "") }
         .confirmationDialog("应用风扇控制方案？", isPresented: $confirm, titleVisibility: .visible) {
             Button("应用") { Task { await apply() } }
             Button("取消", role: .cancel) {}
@@ -143,7 +144,9 @@ struct FanControlPage: View {
     private func refreshHelper() async {
         guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
         helperStatus = HelperInstaller.status
-        let result = await Task.detached { PrivilegedOperations.request("STATUS") }.value
+        let result = await Task.detached {
+            HelperInstaller.installationSupported ? PrivilegedOperations.request("STATUS") : PrivilegedResult(ok: false, message: HelperInstaller.unavailableReason, raw: "")
+        }.value
         helperOnline = result.ok
         actual = FanStatus(result.raw)
         response.append(FanResponsePoint(date: Date(), rpm: model.snapshot.fanRPM, target: actual?.target))

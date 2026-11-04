@@ -6,6 +6,8 @@ import MiniCareCore
 final class SnapshotServer: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data("{}".utf8)
+    private var lastClient = -Double.infinity
+    var hasRecentClient: Bool { lock.withLock { ProcessInfo.processInfo.systemUptime - lastClient < 15 } }
     private let descriptor: Int32
     private let listener: DispatchSourceRead
 
@@ -35,6 +37,7 @@ final class SnapshotServer: @unchecked Sendable {
             defer { close(client) }
             var uid: uid_t = 0, gid: gid_t = 0
             guard getpeereid(client, &uid, &gid) == 0, uid == getuid() else { continue }
+            lock.withLock { lastClient = ProcessInfo.processInfo.systemUptime }
             var timeout = timeval(tv_sec: 0, tv_usec: 200000)
             setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             var noSignal: Int32 = 1

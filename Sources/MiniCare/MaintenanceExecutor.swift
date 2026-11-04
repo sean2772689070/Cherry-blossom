@@ -19,21 +19,21 @@ enum MaintenanceExecutor {
             guard entry.url.standardizedFileURL.path == entry.url.resolvingSymlinksInPath().standardizedFileURL.path else { throw AnalysisError("路径已经发生变化。") }
         }
     }
-    static func execute(_ plan: MaintenancePlan, selection: Set<String>, historyDirectory: URL = MaintenanceHistory.root) throws -> RemovalReceipt {
+    static func execute(_ plan: MaintenancePlan, selection: Set<String>, historyDirectory: URL = MaintenanceHistory.root,
+                        inventoryLoader: () -> ApplicationInventory = FileServices.discoverApplications) throws -> RemovalReceipt {
         guard !plan.cancelled else { throw AnalysisError("扫描未完成，请重新扫描后操作。") }
         let chosen = plan.entries.filter { selection.contains($0.id) }
         guard !chosen.isEmpty, chosen.allSatisfy({ $0.blocked == nil }), selection.isSubset(of: Set(plan.entries.map(\.id))) else { throw AnalysisError("没有可执行的选择。") }
         var receipt = RemovalReceipt(id: UUID(), date: Date(), title: plan.title, appID: plan.app?.bundleID, files: [], failures: [], remaining: [], notes: [])
-        receipt.state = "running"
+        receipt.state = .running
         receipt.plannedPaths = chosen.map { $0.url.path }
         receipt.estimatedBytes = chosen.reduce(0) { $0 + $1.bytes }
-        // Save before doing anything. An unwritable journal aborts the operation.
-        try MaintenanceHistory.save(receipt, directory: historyDirectory)
         if let app = plan.app {
             guard !running(app.bundleID), MaintenanceIdentity(URL(fileURLWithPath: app.path)) == app.identity,
                   Bundle(url: URL(fileURLWithPath: app.path))?.bundleIdentifier == app.bundleID else { throw AnalysisError("应用正在运行或已变化，请退出并重新扫描。") }
-            let inventory = FileServices.applications()
-            let refreshed = UninstallDiscovery.prepare(app.installed, inventory: inventory, measure: false)
+            let inventory = inventoryLoader()
+            try inventory.requireComplete()
+            let refreshed = UninstallDiscovery.prepare(app.installed, inventory: inventory.apps, measure: false)
             for entry in chosen {
                 guard let current = refreshed.entries.first(where: { $0.id == entry.id }), current.blocked == nil else {
                     throw AnalysisError("\(entry.name) 的归属或共享状态已变化，请重新预览。")
@@ -41,7 +41,12 @@ enum MaintenanceExecutor {
             }
         }
         if plan.app == nil {
-            let installed = chosen.contains(where: { $0.kind == .orphan }) ? MaintenanceScans.protectedIdentifiers(FileServices.applications()) : []
+            var installed = Set<String>()
+            if chosen.contains(where: { $0.kind == .orphan }) {
+                let inventory = inventoryLoader()
+                try inventory.requireComplete()
+                installed = try MaintenanceScans.protectedIdentifiers(inventory.apps)
+            }
             let mounted: Set<String>? = chosen.contains(where: { $0.kind == .installer }) ? MaintenanceScans.mountedImages() : []
             for entry in chosen {
                 switch entry.kind {
@@ -70,7 +75,10 @@ enum MaintenanceExecutor {
             }
             return priority($0) < priority($1)
         }
+        // Discovery and validation are read-only. Journal before the first mutation.
+        try MaintenanceHistory.save(receipt, directory: historyDirectory)
         for entry in ordered {
+            if Task.isCancelled { receipt.notes.append("已停止后续处理，已完成项可从记录恢复。"); break }
             do {
                 if let app = plan.app, running(app.bundleID) { throw AnalysisError("软件在操作时重新启动，已停止后续操作。") }
                 // Keep the app available if an earlier component failed, so its
@@ -103,7 +111,7 @@ enum MaintenanceExecutor {
         receipt.notes.append(receipt.failures.isEmpty && receipt.remaining.isEmpty && !hasUnknowns
             ? "本次识别范围内的条目均已移到废纸篓，路径复查通过。"
             : "存在保留、未完成或需进一步检查的项目；请查看明细后再决定后续操作。")
-        receipt.state = receipt.failures.isEmpty ? "completed" : "partial"
+        receipt.state = receipt.failures.isEmpty && receipt.remaining.isEmpty && !hasUnknowns ? .completed : .partial
         try MaintenanceHistory.save(receipt, directory: historyDirectory)
         return receipt
     }

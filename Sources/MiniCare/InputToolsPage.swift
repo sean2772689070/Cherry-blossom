@@ -20,6 +20,7 @@ struct InputToolsPage:View {
     @State private var nonce = UUID().uuidString
     var body:some View {
         PageHeading(title:"鼠标滚动",subtitle:"鼠标滚轮独立处理，保留触控板原生滚动；只在滚动期间执行平滑计算。")
+        CareNotice(message: $message)
         Card(title: "实际运行状态") {
             Text(readiness).font(.callout)
             Text("保存后将设置发送给独立工具组件；以下测试区反映最终收到的滚动，不额外安装全局监听。").font(.caption).foregroundStyle(.secondary)
@@ -53,7 +54,6 @@ struct InputToolsPage:View {
             readiness = note.userInfo?["active"] as? Bool == true ? "已生效 · 独立事件线程正在处理滚动" : note.userInfo?["trusted"] as? Bool == true ? "已授权 · 当前未启用滚动处理" : "组件已连接 · 尚需辅助功能授权"
         }
         .onChange(of:settings.mouse.enabled){_,_ in save()}
-        .alert("鼠标工具",isPresented:Binding(get:{message != nil},set:{if !$0{message=nil}})){Button("知道了"){message=nil}}message:{Text(message ?? "")}
     }
     private func slider(_ title:String,value:Binding<Double>,range:ClosedRange<Double>)->some View{HStack{Text(title).frame(width:60,alignment:.leading);Slider(value:value,in:range);Text(value.wrappedValue,format:.number.precision(.fractionLength(2))).monospacedDigit().frame(width:45)}}
     private func check() {

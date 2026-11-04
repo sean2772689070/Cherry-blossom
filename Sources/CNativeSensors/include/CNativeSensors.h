@@ -4,6 +4,11 @@
 uint32_t mc_smc_open(void);
 void mc_smc_close(uint32_t connection);
 bool mc_smc_read(uint32_t connection, const char *key, double *result);
+// Metadata is immutable for the lifetime of an SMC connection. The caller owns
+// this small value and must discard it when closing/reopening the connection.
+typedef struct { uint32_t key, type, size; } MCSMCKey;
+bool mc_smc_key_info(uint32_t connection, const char *key, MCSMCKey *info);
+bool mc_smc_read_key(uint32_t connection, const MCSMCKey *info, double *result);
 bool mc_smc_write(uint32_t connection, const char *key, double value);
 uint64_t mc_physical_footprint(void);
 typedef struct {
@@ -29,6 +34,9 @@ int mc_process_samples(MCProcessSample *samples, int capacity, int *unreadable, 
 void mc_process_identity(int32_t pid, char *name, int name_capacity, char *path, int path_capacity);
 uint64_t mc_process_footprint(int32_t pid);
 uint64_t mc_process_start_time(int32_t pid);
+typedef void (*MCProcessNameVisitor)(const char *name, void *context);
+// Current-user executable names. Returns false if the snapshot cannot be trusted.
+bool mc_visit_process_names(uint32_t uid, MCProcessNameVisitor visitor, void *context);
 // Streaming directory traversal: no per-directory sibling array, no symlink following.
 typedef struct {
     const char *path;

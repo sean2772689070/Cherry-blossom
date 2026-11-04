@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check Git index contents without printing sensitive matches."""
 import argparse
-from pathlib import PurePosixPath
+from pathlib import PurePosixPath, Path
 import re
 import subprocess
 import sys
@@ -39,15 +39,18 @@ VOLUME = re.compile(r"(?<!/System)/Volumes/([A-Za-z0-9_-]+)")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tracked", action="store_true", help="check the entire Git index")
+    parser.add_argument("--worktree", action="store_true", help="check current tracked and unignored new files, including uncommitted edits")
     args = parser.parse_args()
-    raw = git("ls-files", "-z") if args.tracked else git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
-    paths = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+    raw = git("ls-files", "--cached", "--others", "--exclude-standard", "-z") if args.worktree else git("ls-files", "-z") if args.tracked else git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+    paths = sorted({p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p})
+    if args.worktree:
+        paths = [p for p in paths if Path(p).is_file()]
     failures = []
     for path in paths:
         if excluded(path):
             failures.append((path, "excluded local/private file"))
             continue
-        data = git("show", ":" + path)
+        data = Path(path).read_bytes() if args.worktree else git("show", ":" + path)
         if data[:4] in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\x7fELF"}:
             failures.append((path, "compiled executable"))
         if b"\0" in data:

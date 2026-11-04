@@ -6,19 +6,16 @@ import MiniCareUI
 struct FinderToolsPage: View {
     @State private var configuration = FinderToolsConfiguration.load()
     @State private var message: String?
-    @State private var importing = false
-    @State private var pendingImport = false
     var body: some View {
         PageHeading(title: "访达工具", subtitle: "精简右键菜单，按当前文件显示适用操作。")
+        CareNotice(message: $message)
         Card {
             HStack {
                 Toggle("启用 Cherry blossom 访达菜单", isOn: $configuration.enabled)
                 Spacer()
-                Button("导入 RClick 设置…") { pendingImport = true }.disabled(importing)
                 Button("管理访达扩展") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.ExtensionsPreferences")!) }
             }
-            Text("空白处直接新建文件；选中文件后，常用操作统一收在 Cherry blossom 子菜单。Keka 等其他扩展的入口由系统单独管理。") .font(.caption).foregroundStyle(.secondary)
-            if importing { ProgressView().controlSize(.small) }
+            Text("空白处直接新建文件；选中文件后，常用操作统一收在 Cherry blossom 子菜单。其他扩展的入口由系统单独管理。") .font(.caption).foregroundStyle(.secondary)
         }
         Card(title: "新建文件类型") {
             ForEach(configuration.fileTypes.indices, id: \.self) { index in
@@ -52,11 +49,6 @@ struct FinderToolsPage: View {
             }))
         }
         .onChange(of: configuration.enabled) { _, _ in save() }
-        .confirmationDialog("导入现有 RClick 的菜单和设置？", isPresented: $pendingImport, titleVisibility: .visible) {
-            Button("导入，保留原软件和设置") { importing = true; Task { do { let data = try await Task.detached(priority: .utility) { try FinderToolsImporter.importRClick() }.value; configuration = data; save(); message = "菜单已导入。启用并验证后，再决定是否卸载 RClick。" } catch { message = error.localizedDescription }; importing = false } }
-            Button("取消", role: .cancel) {}
-        }
-        .alert("访达工具", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("知道了") { message = nil } } message: { Text(message ?? "") }
     }
     private func templateDescription(_ type: FinderFileType) -> String {
         if let template = type.templatePath, !template.isEmpty { return (FileManager.default.isReadableFile(atPath: template) ? "模板可读 · " : "模板不可读或已失效 · ") + template }

@@ -47,6 +47,7 @@ public actor Sensors {
     private let volumeLoader: (@Sendable () -> [VolumeInfo])?
     public init(volumeLoader: (@Sendable () -> [VolumeInfo])? = nil) { self.volumeLoader = volumeLoader }
     private let hardware = HardwareSensors()
+    private let diskSampler = DiskCounterSampler()
     private var previousCPU: [UInt64]?
     private var previousCores: [[UInt64]]?
     private var previousNetwork: [String: (UInt64, UInt64)] = [:]
@@ -59,8 +60,11 @@ public actor Sensors {
     private var volumeGeneration = 0
     private var volumeError: String?
     private var cpuAvailable = false
+    private var cachedCores: [Double]?
+    private var coreReadUptime = -Double.infinity
+    private var coreUpdated: Date?
 
-    public func snapshot(forceVolumes: Bool = false) -> MachineSnapshot {
+    public func snapshot(forceVolumes: Bool = false, includeCoreDetails: Bool = true) -> MachineSnapshot {
         var result = MachineSnapshot()
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = lastTime.map { max(0.1, now - $0) } ?? 1
@@ -69,7 +73,10 @@ public actor Sensors {
         result.cpuReady = hadCPU && cpuAvailable
         var issues: [String: String] = [:]
         if !result.cpuReady { issues["cpu"] = cpuAvailable ? "等待第二次采样建立 CPU 基线" : "系统 CPU 统计调用失败" }
-        result.coreUsage = coreUsage()
+        if includeCoreDetails && now - coreReadUptime >= 5 {
+            cachedCores = coreUsage(); coreReadUptime = now; coreUpdated = Date()
+        }
+        result.coreUsage = includeCoreDetails ? cachedCores : nil; result.coreUsageUpdated = includeCoreDetails ? coreUpdated : nil
         let memory = memoryUsage()
         result.memory = memory.0
         result.memoryUsed = memory.0.used
@@ -80,6 +87,7 @@ public actor Sensors {
         result.gpu = hardwareValues.gpu
         result.temperature = hardwareValues.temperature
         result.fanRPM = hardwareValues.fan
+        result.fanCount = hardware.fanCount
         result.fanMinRPM = hardwareValues.fanMin
         result.fanMaxRPM = hardwareValues.fanMax
         result.fanTargetRPM = hardwareValues.fanTarget
@@ -87,7 +95,7 @@ public actor Sensors {
         result.thermalReadings = hardwareValues.readings
         if result.gpu == nil { issues["gpu"] = "图形驱动未提供 GPU 使用率" }
         if result.temperature == nil { issues["temperature"] = "未读到已识别的 CPU 热区，正在等待传感器恢复" }
-        if result.fanRPM == nil { issues["fan"] = "当前未读到风扇转速，机型能力与连接状态待确认" }
+        if result.fanRPM == nil { issues["fan"] = hardware.fanCount == 0 ? "硬件报告无风扇，风扇读数与控制不适用" : "当前未读到风扇转速，机型能力与连接状态待确认" }
         if !memory.0.valid { issues["memory"] = "系统内存统计调用失败" }
         let network = networkCounters()
         if lastTime != nil {
@@ -107,7 +115,7 @@ public actor Sensors {
         if network.isEmpty { issues["network"] = "未发现可读取且启用的 en 网络接口" }
         else if result.networkReady != true { issues["network"] = "等待第二次采样或新接口基线" }
         previousNetwork = network
-        let disks = diskCounters()
+        let disks = diskSampler.values(now: now, forceTopology: forceVolumes)
         for (name, counters) in disks {
             var rate = DiskRate(readErrors: counters.readErrors, writeErrors: counters.writeErrors)
             if lastTime != nil, let old = previousDisks[name] {
@@ -125,7 +133,10 @@ public actor Sensors {
         result.metricIssues = issues
         return result
     }
-    public func refreshVolumes() { scheduleVolumes(force: true) }
+    public func refreshVolumes() {
+        diskSampler.reset()
+        scheduleVolumes(force: true)
+    }
     private func scheduleVolumes(force: Bool) {
         if force { volumeGeneration += 1; lastTopologyRefresh = .distantPast }
         guard volumeTask == nil else { return }
@@ -160,8 +171,10 @@ public actor Sensors {
 
     public func resetRates() {
         hardware.reset()
+        diskSampler.reset()
         previousCPU = nil
         previousCores = nil
+        cachedCores = nil; coreReadUptime = -Double.infinity; coreUpdated = nil
         previousNetwork = [:]
         previousDisks = [:]
         lastTime = nil
@@ -234,27 +247,6 @@ public actor Sensors {
             var value = values[index]
             let name = withUnsafePointer(to: &value.name) { $0.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) } }
             result[name] = (value.received, value.sent)
-        }
-        return result
-    }
-
-    private func diskCounters() -> [String: DiskCounters] {
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else { return [:] }
-        defer { IOObjectRelease(iterator) }
-        var result: [String: DiskCounters] = [:]
-        while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            guard let stats = IORegistryEntryCreateCFProperty(service, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { continue }
-            var children: io_iterator_t = 0
-            guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &children) == KERN_SUCCESS else { continue }
-            defer { IOObjectRelease(children) }
-            while case let child = IOIteratorNext(children), child != 0 {
-                defer { IOObjectRelease(child) }
-                guard let bsd = IORegistryEntryCreateCFProperty(child, "BSD Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String else { continue }
-                func number(_ key: String) -> UInt64 { (stats[key] as? NSNumber)?.uint64Value ?? 0 }
-                result[bsd] = DiskCounters(read: number("Bytes (Read)"), write: number("Bytes (Write)"), readErrors: number("Errors (Read)"), writeErrors: number("Errors (Write)"))
-            }
         }
         return result
     }

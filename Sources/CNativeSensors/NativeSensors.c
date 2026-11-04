@@ -14,6 +14,10 @@
 #include <malloc/malloc.h>
 #include <stdio.h>
 #include <os/log.h>
+#include <errno.h>
+#include <signal.h>
+#include <sys/proc.h>
+#include <stddef.h>
 
 // AppleSMC user-client wire format. Writes are used only by the root helper.
 typedef struct { uint8_t major, minor, build, reserved; uint16_t release; } SMCVersion;
@@ -44,35 +48,46 @@ uint32_t mc_smc_open(void) {
 }
 void mc_smc_close(uint32_t connection) { if (connection) IOServiceClose(connection); }
 
-bool mc_smc_read(uint32_t connection, const char *key, double *result) {
-    if (!connection || !key || strlen(key) != 4 || !result) return false;
+bool mc_smc_key_info(uint32_t connection, const char *key, MCSMCKey *info) {
+    if (!connection || !key || strlen(key) != 4 || !info) return false;
     SMCPacket input = {0}, output = {0};
     input.key = fourcc(key);
     input.command = 9;
     size_t size = sizeof(output);
     if (IOConnectCallStructMethod(connection, 2, &input, sizeof(input), &output, &size) || output.result) return false;
-    SMCKeyInfo info = output.info;
-    if (!info.size || info.size > 32) return false;
+    if (size != sizeof(output) || !output.info.size || output.info.size > 32) return false;
+    *info = (MCSMCKey){ .key = input.key, .type = output.info.type, .size = output.info.size };
+    return true;
+}
+
+bool mc_smc_read_key(uint32_t connection, const MCSMCKey *info, double *result) {
+    if (!connection || !info || !info->size || info->size > 32 || !result) return false;
+    SMCPacket input = {0}, output = {0};
+    input.key = info->key;
     input.command = 5;
-    input.info.size = info.size;
-    memset(&output, 0, sizeof(output));
-    size = sizeof(output);
-    if (IOConnectCallStructMethod(connection, 2, &input, sizeof(input), &output, &size) || output.result) return false;
+    input.info.size = info->size;
+    size_t size = sizeof(output);
+    if (IOConnectCallStructMethod(connection, 2, &input, sizeof(input), &output, &size) || size != sizeof(output) || output.result) return false;
     double value;
-    if (info.type == fourcc("flt ") && info.size == 4) {
+    if (info->type == fourcc("flt ") && info->size == 4) {
         float f; memcpy(&f, output.bytes, 4); value = f;
-    } else if (info.type == fourcc("sp78") && info.size == 2) {
+    } else if (info->type == fourcc("sp78") && info->size == 2) {
         value = (int16_t)((output.bytes[0]<<8) | output.bytes[1]) / 256.0;
-    } else if (info.type == fourcc("fpe2") && info.size == 2) {
+    } else if (info->type == fourcc("fpe2") && info->size == 2) {
         value = ((output.bytes[0]<<8) | output.bytes[1]) / 4.0;
-    } else if (info.type == fourcc("ui8 ") && info.size == 1) {
+    } else if (info->type == fourcc("ui8 ") && info->size == 1) {
         value = output.bytes[0];
-    } else if (info.type == fourcc("ui16") && info.size == 2) {
+    } else if (info->type == fourcc("ui16") && info->size == 2) {
         value = (output.bytes[0]<<8) | output.bytes[1];
     } else { return false; }
     if (!isfinite(value)) return false;
     *result = value;
     return true;
+}
+
+bool mc_smc_read(uint32_t connection, const char *key, double *result) {
+    MCSMCKey info;
+    return mc_smc_key_info(connection, key, &info) && mc_smc_read_key(connection, &info, result);
 }
 
 bool mc_smc_write(uint32_t connection, const char *key, double value) {
@@ -112,6 +127,7 @@ uint64_t mc_relieve_own_memory(void) { return malloc_zone_pressure_relief(NULL, 
 int mc_reclaim_volatile_memory(void) { int state = 0; return vm_purgable_control(mach_task_self(), 0, VM_PURGABLE_PURGE_ALL, &state); }
 
 int mc_network_interfaces(MCNetworkInterface *interfaces, int capacity) {
+    if (!interfaces || capacity <= 0) return -1;
     int mib[] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
     size_t size = 0;
     if (sysctl(mib, 6, NULL, &size, NULL, 0) || !size || size > 4 * 1024 * 1024) return -1;
@@ -125,7 +141,22 @@ int mc_network_interfaces(MCNetworkInterface *interfaces, int capacity) {
         if (header->ifm_type == RTM_IFINFO2 && header->ifm_msglen >= sizeof(struct if_msghdr2)) {
             const struct if_msghdr2 *info = (const struct if_msghdr2 *)cursor;
             char name[IF_NAMESIZE] = {0};
-            if ((info->ifm_flags & IFF_UP) && if_indextoname(info->ifm_index, name) && strncmp(name, "en", 2) == 0 && count < capacity) {
+            if (!(info->ifm_flags & IFF_UP)) { cursor += header->ifm_msglen; continue; }
+            // NET_RT_IFLIST2 normally includes the link-layer name immediately
+            // after the header. Reuse that snapshot instead of another routing
+            // query via if_indextoname for every interface on every sample.
+            const size_t offset = sizeof(*info);
+            if ((info->ifm_addrs & RTA_IFP) && !(info->ifm_addrs & (RTA_IFP - 1)) &&
+                header->ifm_msglen >= offset + offsetof(struct sockaddr_dl, sdl_data)) {
+                const struct sockaddr_dl *link = (const struct sockaddr_dl *)(cursor + offset);
+                size_t length = link->sdl_nlen;
+                if (link->sdl_family == AF_LINK && length > 0 && length < sizeof(name) &&
+                    offsetof(struct sockaddr_dl, sdl_data) + length <= link->sdl_len &&
+                    offset + link->sdl_len <= header->ifm_msglen)
+                    memcpy(name, link->sdl_data, length);
+            }
+            if (!name[0]) if_indextoname(info->ifm_index, name);
+            if (strncmp(name, "en", 2) == 0 && count < capacity) {
                 MCNetworkInterface *item = &interfaces[count++];
                 memset(item, 0, sizeof(*item));
                 strlcpy(item->name, name, sizeof(item->name));
@@ -207,4 +238,47 @@ uint64_t mc_process_footprint(int32_t pid) {
 uint64_t mc_process_start_time(int32_t pid) {
     struct rusage_info_v2 usage = {0};
     return proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0 ? usage.ri_proc_start_abstime : 0;
+}
+
+static bool visit_names(uint32_t filter, uint32_t uid, MCProcessNameVisitor visitor, void *context) {
+    int requested = proc_listpids(filter, uid, NULL, 0);
+    if (requested <= 0 || requested > 65536 * (int)sizeof(pid_t)) return false;
+    int capacity = requested / (int)sizeof(pid_t) + 256;
+    pid_t *pids = calloc((size_t)capacity, sizeof(pid_t));
+    if (!pids) return false;
+    int bytes = proc_listpids(filter, uid, pids, capacity * (int)sizeof(pid_t));
+    int count = bytes / (int)sizeof(pid_t);
+    bool reliable = bytes > 0 && count < capacity;
+    for (int i = 0; i < count && i < capacity; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        if (proc_pidpath(pid, path, sizeof(path)) <= 0) {
+            struct proc_bsdinfo info = {0};
+            if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info) && info.pbi_status == SZOMB) continue;
+            // libproc can deny a defunct setuid process even though its real UID
+            // appears in the list. The kernel's read-only process state is enough
+            // to establish that a zombie cannot reopen a cache.
+            struct kinfo_proc kernel = {0};
+            size_t kernel_size = sizeof(kernel);
+            int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+            if (sysctl(query, 4, &kernel, &kernel_size, NULL, 0) == 0 && kernel_size == sizeof(kernel) && kernel.kp_proc.p_stat == SZOMB) continue;
+            char name[128] = {0};
+            int length = proc_name(pid, name, sizeof(name));
+            if (length > 0 && length < (int)sizeof(info.pbi_name) - 1) { visitor(name, context); continue; }
+            if (kill(pid, 0) == 0 || errno != ESRCH) reliable = false;
+            continue;
+        }
+        const char *name = strrchr(path, '/');
+        visitor(name ? name + 1 : path, context);
+    }
+    free(pids);
+    return reliable;
+}
+
+bool mc_visit_process_names(uint32_t uid, MCProcessNameVisitor visitor, void *context) {
+    if (!visitor) return false;
+    bool effective = visit_names(PROC_UID_ONLY, uid, visitor, context);
+    bool real = visit_names(PROC_RUID_ONLY, uid, visitor, context);
+    return effective && real;
 }

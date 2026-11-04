@@ -143,10 +143,6 @@ import ImageIO
                 try FileManager.default.removeItem(at: workspace)
                 ArchiveRecovery.finish(tracked, directory: recoveryHistory)
                 checks["archive_finished_workspace_journal_removed"] = !FileManager.default.fileExists(atPath: journal.path)
-                let imported = try FinderToolsImporter.importRClick()
-                checks["imports_existing_menu_structure"] = !imported.menu.isEmpty && imported.applications.contains { $0.name == "Terminal" }
-                checks["imports_six_required_file_types"] = Set(imported.fileTypes.map { $0.fileExtension.lowercased() }) == Set([".txt", ".md", ".json", ".docx", ".pptx", ".xlsx"])
-                checks["import_does_not_enable_before_verification"] = !imported.enabled
             } catch { checks["fixture_complete"] = false }
             return try? JSONSerialization.data(withJSONObject: ["checks": checks, "failures": failures, "passed": checks.values.filter { $0 }.count, "total": checks.count], options: [.prettyPrinted, .sortedKeys])
         }.value

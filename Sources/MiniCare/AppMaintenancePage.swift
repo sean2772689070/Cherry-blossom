@@ -25,6 +25,7 @@ struct AppMaintenancePage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             PageHeading(title: "应用管理", subtitle: "内外磁盘的软件、独占数据与可恢复的处理记录。")
+            CareNotice(message: $model.message)
             Picker("应用管理功能", selection: $tab) {
                 ForEach(AppManagementTab.allCases) { item in Text(item.rawValue).tag(item) }
             }.pickerStyle(.segmented).labelsHidden()
@@ -56,9 +57,6 @@ struct AppMaintenancePage: View {
             await model.searchHistory()
         }
         .sheet(item: $model.plan) { value in MaintenancePreviewSheet(model: model, plan: value) }
-        .alert("处理结果", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
-            Button("知道了") { model.message = nil }
-        } message: { Text(model.message ?? "") }
         .confirmationDialog("恢复所选记录中的文件？", isPresented: Binding(get: { model.restoreCandidate != nil }, set: { if !$0 { model.restoreCandidate = nil } }), titleVisibility: .visible) {
             if let receipt = model.restoreCandidate {
                 Button("恢复到原位置") { Task { await model.restore(receipt) } }
@@ -167,7 +165,7 @@ struct AppMaintenancePage: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 5) { Text(receipt.title).font(.headline); Text(receipt.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary) }
                         Spacer()
-                        Text("移动 \(receipt.movedCount) · 已恢复 \(receipt.restoredCount)").font(.caption)
+                        Text((receipt.state?.title ?? "历史记录") + " · 移动 \(receipt.movedCount) · 已恢复 \(receipt.restoredCount)").font(.caption)
                         Button("查看明细") { expandedReceipt = expandedReceipt == receipt.id ? nil : receipt.id; if expandedReceipt != nil { Task { await model.loadDetail(receipt.id) } } }
                         Button("恢复…") { model.prepareRestore(receipt) }.disabled(model.busy || receipt.recoverableCount == 0)
                     }

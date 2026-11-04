@@ -111,7 +111,7 @@ enum ComprehensiveDiagnostics {
                 try MaintenanceHistory.save(receipt, directory: history)
                 let page = try ReceiptDatabase.shared.entries(receipt.id, directory: history, offset: 200)
                 report.checks["restore_page_bounded_and_ordinal_preserved"] = page.count == 200 && page.first?.0 == 200 && page.last?.0 == 399
-                receipt.state = "restoring"; receipt.files = []
+                receipt.state = .restoring; receipt.files = []
                 try ReceiptDatabase.shared.recoveryState(receipt, directory: history, restoredIndex: 250)
                 try ReceiptDatabase.shared.recoveryState(receipt, directory: history, restoredIndex: 250)
                 let summary = try ReceiptDatabase.shared.load(directory: history, id: receipt.id).first

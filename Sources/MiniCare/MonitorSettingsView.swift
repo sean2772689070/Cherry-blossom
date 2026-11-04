@@ -39,7 +39,7 @@ struct MonitorSettingsView: View {
             HStack {
                 Toggle("显示第二行标签", isOn: $settings.showLabels)
                 Toggle("分隔线", isOn: $settings.separators)
-                Text("文字统一为白色").font(.caption).foregroundStyle(.secondary)
+                Text("文字随菜单栏明暗自动适配").font(.caption).foregroundStyle(.secondary)
             }
             Text("CPU 温度为可用 CPU 热区传感器的平均值；SSD 表示所选磁盘的空间使用率。主界面关闭后，菜单栏仍运行。")
                 .font(.caption).foregroundStyle(.secondary)
@@ -60,7 +60,7 @@ struct MonitorSettingsView: View {
                     }
                 }
             Text(loginStatus).font(.caption).foregroundStyle(.secondary)
-            Text("关闭窗口、⌘W 或 ⌘Q 会释放主界面进程，独立菜单栏进程继续工作。通过菜单栏可重新打开主界面；“彻底退出”会关闭两个进程。登录启动时只显示菜单栏。")
+            Text("关闭窗口、⌘W 或 ⌘Q 会释放主界面进程，独立菜单栏进程继续工作。通过菜单栏可重新打开主界面；“彻底退出”会停止菜单栏、鼠标工具和归档任务。登录启动时只显示菜单栏。")
                 .font(.callout).foregroundStyle(.secondary)
             Button("查看系统登录项设置") { SMAppService.openSystemSettingsLoginItems() }
             if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }

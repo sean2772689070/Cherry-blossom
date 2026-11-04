@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "${0:A:h:h}"
 export CHERRY_VERSION="${CHERRY_VERSION:-0.12.0}"
-export CHERRY_BUILD_NUMBER="${CHERRY_BUILD_NUMBER:-40}"
+export CHERRY_BUILD_NUMBER="${CHERRY_BUILD_NUMBER:-44}"
 python3 - <<'PYVERSION'
 import os, re
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", os.environ['CHERRY_VERSION']):
@@ -12,9 +12,7 @@ if not re.fullmatch(r"[0-9]+", os.environ['CHERRY_BUILD_NUMBER']):
 PYVERSION
 swift build -c release
 codec_source="vendor/7zip/CPP/7zip/Bundles/Alone2"
-if [[ ! -x "$codec_source/b/m_arm64/7zz" ]]; then
-    make -C "$codec_source" -f ../../cmpl_mac_arm64.mak -j4
-fi
+make -C "$codec_source" -f ../../cmpl_mac_arm64.mak -j4
 if [[ -f scripts/make-icon.swift && (! -f Assets/AppIcon.icns || scripts/make-icon.swift -nt Assets/AppIcon.icns) ]]; then
     swift scripts/make-icon.swift Assets
     iconutil -c icns Assets/AppIcon.iconset -o Assets/AppIcon.icns
@@ -26,6 +24,8 @@ cp "$codec_source/b/m_arm64/7zz" "$app/Contents/Library/ArchiveCodec"
 cp vendor/7zip/DOC/License.txt vendor/7zip/DOC/copying.txt vendor/7zip/DOC/unRarLicense.txt "$app/Contents/Resources/Licenses/7zip/"
 codesign --force --sign "${MINICARE_SIGN_IDENTITY:-Copy Local Development}" --options runtime "$app/Contents/Library/ArchiveCodec"
 cp .build/release/MiniCare "$app/Contents/MacOS/MiniCare"
+cp .build/release/MiniCareDevelopmentCheck "$app/Contents/Library/DevelopmentUpdateCheck"
+codesign --force --sign "${MINICARE_SIGN_IDENTITY:-Copy Local Development}" --options runtime "$app/Contents/Library/DevelopmentUpdateCheck"
 mkdir -p "$app/Contents/Resources/Templates" "$app/Contents/Resources/Licenses"
 cp vendor/tool-references/libarchive-COPYING "$app/Contents/Resources/Licenses/libarchive-COPYING"
 cp Assets/Templates/* "$app/Contents/Resources/Templates/"
@@ -95,6 +95,7 @@ for bundle in sys.argv[1:]:
     info = plistlib.loads(target.read_bytes())
     info['CFBundleShortVersionString'] = os.environ['CHERRY_VERSION']
     info['CFBundleVersion'] = os.environ['CHERRY_BUILD_NUMBER']
+    info['CherrySupportsPrivilegedHelper'] = os.environ.get('MINICARE_SIGN_IDENTITY', 'Copy Local Development') != '-'
     target.write_bytes(plistlib.dumps(info))
 PYVERSION
 # Every bundle owns a real icon and declares the complete filename. A new

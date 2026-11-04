@@ -13,8 +13,12 @@ let package = Package(
     ],
     targets: [
         .testTarget(name: "MiniCareCoreTests", dependencies: ["MiniCareCore"]),
+        .testTarget(name: "MiniCareTests", dependencies: ["MiniCare", "CherryToolsCore", "MiniCareDevelopment"]),
+        .target(name: "MiniCareSupport"),
+        .target(name: "MiniCareDevelopment", dependencies: ["MiniCareSupport"]),
+        .executableTarget(name: "MiniCareDevelopmentCheck", dependencies: ["MiniCareDevelopment"]),
         .target(name: "CNativeSensors", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("Security"), .linkedFramework("ServiceManagement")]),
-        .target(name: "MiniCareCore", dependencies: ["CNativeSensors"], linkerSettings: [.linkedFramework("ServiceManagement"), .linkedFramework("Security")]),
+        .target(name: "MiniCareCore", dependencies: ["CNativeSensors", "MiniCareSupport"], linkerSettings: [.linkedFramework("ServiceManagement"), .linkedFramework("Security")]),
         .target(name: "MiniCareUI", dependencies: ["MiniCareCore"]),
         .executableTarget(name: "MiniCarePrivilegedHelper", dependencies: ["CNativeSensors"], exclude: ["Info.plist", "launchd.plist"], linkerSettings: [
             .linkedFramework("IOKit"), .linkedFramework("Security"),
@@ -22,10 +26,10 @@ let package = Package(
         ]),
         .systemLibrary(name: "CSQLite"),
         .systemLibrary(name: "CArchive"),
-        .target(name: "CherryToolsCore", dependencies: ["CArchive", "CNativeSensors"]),
+        .target(name: "CherryToolsCore", dependencies: ["CArchive", "CNativeSensors", "MiniCareSupport"]),
         .target(name: "CherryToolsRuntime", dependencies: ["CherryToolsCore", "MiniCareUI"]),
         .executableTarget(name: "CherryAgent", dependencies: ["CherryToolsCore", "CherryToolsRuntime"], linkerSettings: [.linkedFramework("ApplicationServices")]),
-        .executableTarget(name: "MiniCare", dependencies: ["MiniCareCore", "MiniCareUI", "CSQLite", "CherryToolsCore", "CherryToolsRuntime"], linkerSettings: [.linkedFramework("ServiceManagement")]),
+        .executableTarget(name: "MiniCare", dependencies: ["MiniCareDevelopment", "MiniCareCore", "MiniCareUI", "CSQLite", "CherryToolsCore", "CherryToolsRuntime"], linkerSettings: [.linkedFramework("ServiceManagement")]),
         .executableTarget(name: "MiniCareMonitor", dependencies: ["MiniCareCore"]),
         .executableTarget(name: "MiniCarePanel", dependencies: ["MiniCareCore", "MiniCareUI"])
     ],

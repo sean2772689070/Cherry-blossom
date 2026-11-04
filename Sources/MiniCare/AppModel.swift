@@ -30,11 +30,20 @@ final class AppModel: ObservableObject {
         monitorTask = Task { [weak self] in
             await MonitorLifecycle.startMonitor()
             while !Task.isCancelled {
-                guard let self else { return }
-                if self.monitoring && self.telemetryVisible && NSApp.windows.contains(where: { $0.isVisible && $0.occlusionState.contains(.visible) }) { await self.refresh() }
-                do { try await Task.sleep(for: .seconds(self.snapshot.sampleInterval ?? 2)) } catch { return }
+                // Do not retain the model across the sleep: its task must end
+                // when the owning scene releases it.
+                guard let interval = await self?.refreshIfVisible() else { return }
+                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
             }
         }
+    }
+
+    deinit { monitorTask?.cancel(); scanProgressTask?.cancel(); scanTask?.cancel() }
+
+    private func refreshIfVisible() async -> Double {
+        if monitoring && telemetryVisible && NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible) }) { await refresh() }
+        let interval = snapshot.sampleInterval ?? 2
+        return interval.isFinite ? min(10, max(1, interval)) : 2
     }
 
     func refresh(forceVolumes: Bool = false) async {
@@ -43,9 +52,13 @@ final class AppModel: ObservableObject {
         }
         guard !sampling else { return }
         sampling = true
-        guard let value = await Task.detached(priority: .utility, operation: { MonitorIPC.fetch() }).value else { connected = false; sampling = false; return }
-        connected = Date().timeIntervalSince(value.updated) < 15 && value.monitorPaused != true
-        snapshot = value
+        defer { sampling = false }
+        let value = await Task.detached(priority: .utility, operation: { MonitorIPC.fetch() }).value
+        guard !Task.isCancelled else { return }
+        guard let value else { if connected { connected = false }; return }
+        let fresh = Date().timeIntervalSince(value.updated) < 15 && value.monitorPaused != true
+        if connected != fresh { connected = fresh }
+        if value.updated != snapshot.updated || value.monitorPaused != snapshot.monitorPaused || value.sampleInterval != snapshot.sampleInterval { snapshot = value }
         if value.monitorPaused != true, Date().timeIntervalSince(value.updated) < 15 {
             if let previous = lastAttentionSample, value.updated.timeIntervalSince(previous) > 10 { pressureSince = nil; diskSince = nil }
             lastAttentionSample = value.updated
@@ -56,13 +69,12 @@ final class AppModel: ObservableObject {
             var hints: [String] = []
             if let since = pressureSince, value.updated.timeIntervalSince(since) >= 60 { hints.append("系统报告内存压力已持续至少 1 分钟，可查看应用排行后按需退出闲置软件。") }
             if let since = diskSince, value.updated.timeIntervalSince(since) >= 60 { hints.append("内置盘可用空间低于 10 GB 且占用超过 90%，已持续至少 1 分钟，可先分析下载目录。") }
-            attention = hints
-        } else { attention = []; pressureSince = nil; diskSince = nil }
-        if value.cpuReady, history.last?.date != value.updated {
-            history.append(MetricPoint(cpu: value.cpu, memory: value.memoryFraction * 100, gpu: value.gpu ?? 0, download: value.download, upload: value.upload, date: value.updated))
+            if attention != hints { attention = hints }
+        } else { if !attention.isEmpty { attention = [] }; pressureSince = nil; diskSince = nil }
+        if fresh, value.cpuReady, history.last?.date != value.updated {
+            history.append(MetricPoint(cpu: value.cpu, memory: value.memoryFraction * 100, gpu: value.gpu ?? 0, download: value.download, upload: value.upload, date: value.updated, networkReady: value.networkReady == true))
             if history.count > 60 { history.removeFirst(history.count - 60) }
         }
-        sampling = false
     }
 
     func chooseFolder() {

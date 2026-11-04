@@ -8,6 +8,7 @@ struct FileToolsPage: View {
     @State private var comparison: FileGroup?
     var body: some View {
         PageHeading(title: "文件整理", subtitle: "大文件、旧文件、内容重复与相似照片，按需扫描。")
+        CareNotice(message: $model.error)
         Card {
             Picker("扫描方式", selection: $model.mode) {
                 ForEach(AnalysisMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
@@ -51,7 +52,11 @@ struct FileToolsPage: View {
                     Text("已选 \(model.selected.count) 项 · \(Format.bytes(model.selectionBytes))").font(.headline)
                 }
                 if result.cancelled { Text("扫描已停止；当前结果不完整。").foregroundStyle(.secondary) }
-                if result.limited { Text("已达到本次结果或比较上限。可缩小扫描目录进一步查看。").foregroundStyle(.secondary) }
+                if result.limited { Text("已达到本批结果或比较上限；相似照片可能有漏检，请逐张核对。").foregroundStyle(.secondary) }
+                if result.nextPhotoPage != nil && !result.cancelled {
+                    Text("每批最多2,000张，与上一批末尾64张交叉比较；远距离跨批相似照片仍可能漏检。下一批会替换当前结果，请先完成本批核对。").font(.caption).foregroundStyle(.secondary)
+                    Button("继续分析下一批照片") { model.continuePhotos() }.disabled(model.running || model.removing)
+                }
                 HStack {
                     Button("取消所有选择") { model.selected = [] }.disabled(model.removing)
                     Spacer()
@@ -91,9 +96,6 @@ struct FileToolsPage: View {
             EmptyHint(icon: "doc.text.magnifyingglass", title: "选择范围，按需整理", detail: "扫描跳过应用包、照片图库、符号链接和其他卷。不会自动删除扫描结果。")
         }
         Color.clear.frame(height: 0)
-            .alert("文件整理", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-                Button("知道了") { model.error = nil }
-            } message: { Text(model.error ?? "") }
             .sheet(isPresented: $model.confirm) {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("确认移动所选文件").font(.title2.bold())
@@ -115,7 +117,7 @@ struct FileToolsPage: View {
         case .large: "按体积排序，最多显示 500 个文件。"
         case .old: "按最后修改时间从早到晚排序，最多显示 500 项；旧文件仍可能是重要资料。"
         case .duplicates: "磁盘索引 → 大小分组 → 首尾摘要 → 完整 SHA-256 校验；硬链接只计一次。"
-        case .photos: "最多分析 2,000 张；感知摘要筛选后使用 Apple Vision 复核，结果需要人工判断。"
+        case .photos: "每批最多分析 2,000 张，可继续下一批；感知摘要筛选后使用 Apple Vision 复核，结果需要人工判断。"
         }
     }
 }

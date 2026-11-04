@@ -1,3 +1,4 @@
+import MiniCareDevelopment
 import MiniCareCore
 import SwiftUI
 import AppKit
@@ -69,12 +70,19 @@ enum MonitorLifecycle {
 @main
 struct MiniCareApp: App {
     @NSApplicationDelegateAdaptor(FrontendDelegate.self) private var delegate
-    @StateObject private var model = AppModel(startMonitoring: !CommandLine.arguments.contains(where: { ["--diagnose-junk", "--diagnose-comprehensive", "--diagnose-helper-transport", "--diagnose", "--diagnose-maintenance", "--diagnose-tools", "--migrate-archives", "--benchmark-scans", "--register-login", "--unregister-login", "--login-status", "--quit-all", "--close-frontend", "--install-helper", "--privileged"].contains($0) }))
+    @StateObject private var model = AppModel(startMonitoring: !CommandLine.arguments.contains(where: { ["--diagnose-development", "--diagnose-junk", "--diagnose-comprehensive", "--diagnose-helper-transport", "--diagnose", "--diagnose-maintenance", "--diagnose-tools", "--migrate-archives", "--benchmark-scans", "--register-login", "--unregister-login", "--login-status", "--quit-all", "--close-frontend", "--install-helper", "--privileged"].contains($0) }))
     var body: some Scene {
         WindowGroup("Cherry blossom", id: "dashboard") {
             DashboardView().environmentObject(model).frame(minWidth: 980, minHeight: 680)
                 .task {
-                    if CommandLine.arguments.contains("--diagnose-junk") {
+                    if CommandLine.arguments.contains("--diagnose-development") {
+                        do {
+                            let snapshot = try await DevelopmentEnvironmentService.shared.scan()
+                            let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                            print(String(decoding: try encoder.encode(snapshot), as: UTF8.self))
+                        } catch { print("DEVELOPMENT_ERROR=\(error.localizedDescription)"); exit(EXIT_FAILURE) }
+                        NSApplication.shared.terminate(nil)
+                    } else if CommandLine.arguments.contains("--diagnose-junk") {
                         await JunkCleanupDiagnostics.run(); NSApplication.shared.terminate(nil)
                     } else if CommandLine.arguments.contains("--diagnose-comprehensive") {
                         await ComprehensiveDiagnostics.run(); NSApplication.shared.terminate(nil)

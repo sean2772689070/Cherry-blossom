@@ -1,8 +1,6 @@
 .build/
 build/
 .DS_Store
-integrations/tinycast-tools/dist/
-integrations/tinycast-tools/build/
 
 # Local settings, machine snapshots, and migration backups
 .local/

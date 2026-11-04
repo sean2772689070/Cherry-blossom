@@ -43,7 +43,7 @@ public struct DiskRate: Codable, Sendable {
 }
 
 public struct MetricPoint: Identifiable, Sendable {
-    public init(cpu: Double, memory: Double, gpu: Double = 0, download: Double = 0, upload: Double = 0, date: Date = Date()) { self.cpu = cpu; self.memory = memory; self.gpu = gpu; self.download = download; self.upload = upload; self.date = date }
+    public init(cpu: Double, memory: Double, gpu: Double = 0, download: Double = 0, upload: Double = 0, date: Date = Date(), networkReady: Bool = true) { self.cpu = cpu; self.memory = memory; self.gpu = gpu; self.download = download; self.upload = upload; self.date = date; self.networkReady = networkReady }
     public let id = UUID()
     public let date: Date
     public let cpu: Double
@@ -51,6 +51,7 @@ public struct MetricPoint: Identifiable, Sendable {
     public let gpu: Double
     public let download: Double
     public let upload: Double
+    public let networkReady: Bool
 }
 
 public struct MachineSnapshot: Codable, Sendable {
@@ -58,6 +59,8 @@ public struct MachineSnapshot: Codable, Sendable {
     public var gpu: Double?
     public var temperature: Double?
     public var fanRPM: Double?
+    public var fanCount: Int?
+    public var coreUsageUpdated: Date?
     public var fanMinRPM: Double?
     public var fanMaxRPM: Double?
     public var fanTargetRPM: Double?

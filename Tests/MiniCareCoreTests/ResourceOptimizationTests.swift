@@ -101,3 +101,29 @@ private func captureWalk(_ root: URL, capture: WalkCapture) -> Int32 {
     #expect(partial.files.count == 3)
     #expect(captureWalk(root.appendingPathComponent("escape"), capture: WalkCapture()) == -1)
 }
+
+@Test func fanlessHardwareDoesNotReopenSMCOnEveryRetryInterval() {
+    var opens = 0, time = 0.0
+    let sensors = HardwareSensors(open: { opens += 1; return 1 }, close: { _ in }, read: { _, key in
+        if key == "FNum" { return 0 }
+        return key == "Tp0b" ? 45 : nil
+    }, clock: { time })
+    for index in 0..<100 { time = Double(index * 60); _ = sensors.values() }
+    #expect(opens == 1)
+    #expect(sensors.fanCount == 0)
+    sensors.reset(); _ = sensors.values()
+    #expect(opens == 2)
+}
+
+@Test func missingPrimaryConfigurationUsesSharedLastGoodBackup() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("settings.json")
+    var settings = MonitorSettings(); settings.interval = 5
+    try ConfigurationFile.write(JSONEncoder().encode(settings), to: file)
+    try FileManager.default.removeItem(at: file)
+    let recovered = ConfigurationFile.load(MonitorSettings.self, at: file)
+    #expect(recovered.value?.interval == 5)
+    #expect(recovered.issue != nil)
+}

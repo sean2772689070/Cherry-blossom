@@ -56,7 +56,7 @@ struct FeatureReadinessView: View {
     private func refresh() async {
         nonce = UUID().uuidString; mouse = "等待工具组件回应；未启动时请启用鼠标功能"
         DistributedNotificationCenter.default().postNotificationName(Notification.Name("local.sean.MiniCare.agentReadiness"), object: nonce, userInfo: nil, deliverImmediately: true)
-        let result = await Task.detached { (PrivilegedOperations.request("STATUS"), MonitorIPC.fetch()) }.value
+        let result = await Task.detached { (HelperInstaller.installationSupported ? PrivilegedOperations.request("STATUS") : PrivilegedResult(ok: false, message: HelperInstaller.unavailableReason, raw: ""), MonitorIPC.fetch()) }.value
         if let status = FanStatus(result.0.raw) {
             helper = status.version >= 9 ? status.supported ? "已连接 · 新算法可用" : "已连接 · 当前机型只读" : "已连接 · 需要更新助手"
         } else { helper = result.0.message }

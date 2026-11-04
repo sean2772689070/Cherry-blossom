@@ -2,11 +2,13 @@ import Foundation
 import Darwin
 import CNativeSensors
 import ServiceManagement
+import Security
 
 public struct PrivilegedResult: Sendable {
     public let ok: Bool
     public let message: String
     public let raw: String
+    public init(ok: Bool, message: String, raw: String) { self.ok = ok; self.message = message; self.raw = raw }
 }
 
 public enum PrivilegedOperations {
@@ -94,6 +96,9 @@ public actor MemoryReclaimer {
     private var running = false
     public static func reclaim() async -> MemoryCleanupResult { await coordinator.perform() }
     private func perform() async -> MemoryCleanupResult {
+        guard HelperInstaller.installationSupported else {
+            return MemoryCleanupResult(before: 0, after: 0, reclaimed: 0, message: HelperInstaller.unavailableReason, privileged: false)
+        }
         let sensors = Sensors()
         let memory = await sensors.memoryOnly(), before = memory.used
         guard memory.valid else { return MemoryCleanupResult(before: before, after: before, reclaimed: 0, message: "内存统计不可用，未请求缓存回收。", privileged: false) }
@@ -110,8 +115,17 @@ public actor MemoryReclaimer {
 }
 
 @MainActor public enum HelperInstaller {
+    public nonisolated static let unavailableReason = "当前构建不具备权限助手所需的签名，提供只读硬件监测；风扇写入与提权缓存回收不可用。"
+    public nonisolated static let installationSupported: Bool = {
+        if Bundle.main.object(forInfoDictionaryKey: "CherrySupportsPrivilegedHelper") as? Bool == false { return false }
+        var code: SecCode?, requirement: SecRequirement?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString("certificate root = H\"200085BDDD2FA4AA9BA9C8E56065535DB981BC61\"" as CFString, [], &requirement) == errSecSuccess, let requirement else { return false }
+        return SecCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess
+    }()
     public static let service = SMAppService.daemon(plistName: "com.sean.MiniCare.privileged.plist")
     public static func install() throws {
+        guard installationSupported else { throw NSError(domain: "MiniCare.HelperInstall", code: 2, userInfo: [NSLocalizedDescriptionKey: unavailableReason]) }
         // The private local certificate cannot register this daemon through
         // SMAppService. Isolate the legacy signed installer at the C boundary.
         var description = [CChar](repeating: 0, count: 2048)
@@ -121,7 +135,8 @@ public actor MemoryReclaimer {
         }
     }
     public static var status: String {
-        switch service.status {
+        guard installationSupported else { return unavailableReason }
+        return switch service.status {
         case .enabled: "权限助手已登记"
         case .requiresApproval: "请在系统登录项与扩展中批准权限助手"
         case .notRegistered: "权限助手未安装"

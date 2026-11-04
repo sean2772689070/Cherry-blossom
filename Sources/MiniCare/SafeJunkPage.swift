@@ -32,7 +32,7 @@ import QuickLook
     var visible: [JunkCandidate] { Array(filtered.dropFirst(min(page, pageCount - 1) * 100).prefix(100)) }
     func load() async {
         do {
-            let value = try await Task.detached(priority: .utility) { (try JunkProtectionSettings.load(), try JunkPendingStore.records()) }.value
+            let value = try await Task.detached(priority: .utility) { (try JunkProtectionSettings.load(), try JunkPendingStore.reconcileCompleted()) }.value
             protection = value.0; protectionReady = true; pending = value.1
         } catch { self.error = error.localizedDescription; protectionReady = false }
     }

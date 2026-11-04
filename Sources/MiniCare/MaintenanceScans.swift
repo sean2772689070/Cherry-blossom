@@ -5,12 +5,14 @@ import MiniCareCore
 /// These scans run only while their management surface is open. Enumeration is
 /// shallow for metadata and capped for user-selected installer folders.
 enum MaintenanceScans {
-    static func protectedIdentifiers(_ inventory: [InstalledApp]) -> Set<String> {
+    static func protectedIdentifiers(_ inventory: [InstalledApp]) throws -> Set<String> {
         var ids = Set(inventory.map(\.bundleID))
         ids.formUnion(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         for app in inventory {
-            if Task.isCancelled { return ids }
-            ids.formUnion(UninstallDiscovery.identifiers(app))
+            try Task.checkCancellation()
+            let evidence = UninstallDiscovery.identifierEvidence(app)
+            guard evidence.complete else { throw AnalysisError("\(app.name) 的嵌入组件清单未能完整读取或超出预算，无法可靠判断孤立残留；未授权移除。") }
+            ids.formUnion(evidence.ids)
         }
         for root in [URL(fileURLWithPath: "/System/Applications"), URL(fileURLWithPath: "/System/Library/CoreServices")] {
             guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
@@ -54,7 +56,9 @@ enum MaintenanceScans {
     }
     static func orphans(inventory: [InstalledApp], progress: ScanProgress) -> MaintenanceScan {
         var result = MaintenanceScan()
-        let installed = protectedIdentifiers(inventory)
+        let installed: Set<String>
+        do { installed = try protectedIdentifiers(inventory) }
+        catch { result.cancelled = Task.isCancelled; result.issues.append(MaintenanceIssue(path: "应用归属检查", message: error.localizedDescription)); return result }
         if Task.isCancelled { result.cancelled = true; return result }
         var seen = Set<String>()
         for relative in UninstallDiscovery.supportRoots {

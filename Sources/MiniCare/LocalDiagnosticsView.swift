@@ -52,7 +52,7 @@ struct LocalDiagnosticsView: View {
         defer { loading = false }
         let values = await Task.detached(priority: .utility) { () -> (MachineSnapshot?, PrivilegedResult, Double, [String]) in
             let snapshot = MonitorIPC.fetch(), start = ProcessInfo.processInfo.systemUptime
-            let helper = PrivilegedOperations.request("STATUS")
+            let helper = HelperInstaller.installationSupported ? PrivilegedOperations.request("STATUS") : PrivilegedResult(ok: false, message: HelperInstaller.unavailableReason, raw: "")
             let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
             let issues = [ConfigurationFile.load(MonitorSettings.self, at: MonitorSettings.preferencesURL).issue,
                           ConfigurationFile.load(FanPreferences.self, at: FanPreferences.file).issue,
@@ -62,7 +62,7 @@ struct LocalDiagnosticsView: View {
         }.value
         let snapshot = values.0, age = snapshot.map { max(0, Date().timeIntervalSince($0.updated)) }
         checks = [LocalHealthCheck(title: "菜单栏数据", state: snapshot?.monitorPaused == true ? "指标采样暂停" : age.map { $0 < 15 ? "已连接" : "快照过期" } ?? "未连接", detail: age.map { "最近读数距今 \(Int($0)) 秒；暂停时风扇心跳仍独立工作" } ?? "请检查菜单栏组件与登录项"),
-                  LocalHealthCheck(title: "权限助手", state: values.1.ok ? "已连接" : "未就绪", detail: FanStatus(values.1.raw).map { "协议 \($0.version) · \($0.controller) · \($0.reasonText)" } ?? "请在功能就绪检查中安装或重新授权"),
+                  LocalHealthCheck(title: "权限助手", state: values.1.ok ? "已连接" : HelperInstaller.installationSupported ? "未就绪" : "当前构建只读", detail: FanStatus(values.1.raw).map { "协议 \($0.version) · \($0.controller) · \($0.reasonText)" } ?? values.1.message),
                   LocalHealthCheck(title: "配置读取", state: values.3.isEmpty ? "通过" : "需要处理", detail: values.3.isEmpty ? "监控、风扇、鼠标与访达配置可读取；首次安装可使用默认值" : values.3.joined(separator: "；")),
                   LocalHealthCheck(title: "登录恢复", state: MonitorLifecycle.loginStatus, detail: "启用后由系统在登录时启动独立监控"),
                   LocalHealthCheck(title: "归档组件", state: FileManager.default.isExecutableFile(atPath: SevenZipCodec.executable.path) ? "组件存在" : "组件缺失", detail: "此检查不运行归档任务；格式兼容性由合成回归另行验证")]

@@ -37,7 +37,7 @@ struct DataSourcesView: View {
                     }
                 }
             }
-            Text("所有数据来自本机内核、驱动或硬件读数。权限不能消除采样时差、硬件传感器误差或接口语义限制；这里提供可追溯来源，而不声称仪器级的绝对准确。")
+            Text("核心明细与GPU读数最多每5秒更新，磁盘容量约每30秒更新。所有数据来自本机内核、驱动或硬件读数。权限不能消除采样时差、硬件传感器误差或接口语义限制；这里提供可追溯来源，而不声称仪器级的绝对准确。")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(24).frame(width: 730, height: 640).background(CareTheme.surface)
     }

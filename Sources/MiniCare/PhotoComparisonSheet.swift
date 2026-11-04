@@ -13,7 +13,8 @@ actor PhotoPreviewCache {
     private var cost = 0
     private var decodes = 0
     func image(_ file: AnalysisFile, maxSize: Int) async -> CGImage? {
-        let key = "\(file.id)|\(file.identity.modifiedSeconds)|\(file.identity.modifiedNanos)|\(maxSize)"
+        guard FileIdentity(file.url) == file.identity else { return nil }
+        let key = "\(file.id)|\(file.identity.device)|\(file.identity.inode)|\(file.identity.modifiedSeconds)|\(file.identity.modifiedNanos)|\(file.identity.changedSeconds ?? 0)|\(file.identity.changedNanos ?? 0)|\(maxSize)"
         serial &+= 1
         if var entry = entries[key] { entry.used = serial; entries[key] = entry; return entry.image }
         while decodes >= 2 {
@@ -23,10 +24,13 @@ actor PhotoPreviewCache {
         if var entry = entries[key] { serial &+= 1; entry.used = serial; entries[key] = entry; return entry.image }
         decodes += 1
         defer { decodes -= 1 }
-        let image = await Task.detached(priority: .utility) { () -> CGImage? in
+        let worker = Task.detached(priority: .utility) { () -> CGImage? in
             guard !Task.isCancelled, FileIdentity(file.url) == file.identity else { return nil }
-            return autoreleasepool { PhotoAnalysis.thumbnail(file.url, maxSize: maxSize) }
-        }.value
+            let image = autoreleasepool { PhotoAnalysis.thumbnail(file.url, maxSize: maxSize) }
+            guard FileIdentity(file.url) == file.identity else { return nil }
+            return image
+        }
+        let image = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
         guard let image, !Task.isCancelled else { return nil }
         let bytes = image.bytesPerRow * image.height
         guard bytes <= 24 * 1024 * 1024 else { return image }

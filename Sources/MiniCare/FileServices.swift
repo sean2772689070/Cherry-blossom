@@ -7,6 +7,11 @@ struct ApplicationInventory: Sendable {
     var apps: [InstalledApp] = []
     var issues: [MaintenanceIssue] = []
     var cancelled = false
+    func requireComplete() throws {
+        guard !cancelled, issues.isEmpty else {
+            throw AnalysisError("应用清单不完整，无法确认数据是否共享。请连接搜索位置并解决读取权限后重新扫描。")
+        }
+    }
 }
 
 enum FileServices {

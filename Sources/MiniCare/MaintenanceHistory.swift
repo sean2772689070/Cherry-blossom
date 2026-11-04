@@ -93,9 +93,28 @@ enum MaintenanceHistory {
         // A trashed symbolic link must be checked without following its target.
         isTrash(url.deletingLastPathComponent().appendingPathComponent(".cherry-blossom-check"))
     }
-    static func restore(_ original: RemovalReceipt, directory: URL = root, selectedPaths: Set<String>? = nil) throws -> RemovalReceipt {
+    static func restore(_ original: RemovalReceipt, directory: URL = root, selectedPaths: Set<String>? = nil,
+                        validate: (TrashedEntry) throws -> (URL, URL) = validateRestore) throws -> RemovalReceipt {
         guard var receipt = try ReceiptDatabase.shared.load(directory: directory, id: original.id).first else { throw AnalysisError("操作记录已不存在，请刷新后重试。") }
-        receipt.state = "restoring"
+        if receipt.state == .restoring, let pending = receipt.pendingPath {
+            for offset in stride(from: 0, to: receipt.movedCount, by: 200) {
+                let page = try ReceiptDatabase.shared.entries(receipt.id, directory: directory, offset: offset)
+                if let (index, item) = page.first(where: { $0.1.originalPath == pending }) {
+                    let target = URL(fileURLWithPath: pending)
+                    if let trash = item.trashPath, !UninstallDiscovery.exists(URL(fileURLWithPath: trash)), MaintenanceIdentity(target) == item.identity {
+                        receipt.pendingPath = nil
+                        try ReceiptDatabase.shared.recoveryState(receipt, directory: directory, restoredIndex: index)
+                    } else if item.trashPath.map({ UninstallDiscovery.exists(URL(fileURLWithPath: $0)) }) == true {
+                        // The previous move did not consume its source; retry through normal validation.
+                        receipt.pendingPath = nil
+                        try ReceiptDatabase.shared.recoveryState(receipt, directory: directory)
+                    }
+                    break
+                }
+            }
+            guard receipt.pendingPath == nil else { throw AnalysisError("中断恢复的文件状态无法确认，请核对原位置与废纸篓；没有继续移动。") }
+        }
+        receipt.state = .restoring
         try ReceiptDatabase.shared.recoveryState(receipt, directory: directory)
         var failures: [String] = [], failureCount = 0, restored = 0
         // Two bounded passes preserve data-before-agent/link ordering for arbitrarily large receipts.
@@ -105,13 +124,15 @@ enum MaintenanceHistory {
                 let page = try ReceiptDatabase.shared.entries(receipt.id, directory: directory, offset: offset)
                 if page.isEmpty { break }
                 for (index, item) in page where !item.restored && (selectedPaths?.contains(item.originalPath) ?? true) && ((item.kind == .link || item.kind == .agent) == deferred) {
+                    var moved = false
                     do {
                         try Task.checkCancellation()
-                        let (source, target) = try validateRestore(item)
+                        let (source, target) = try validate(item)
                         guard FileServices.isPlainDirectory(target.deletingLastPathComponent()) else { throw AnalysisError("原父目录不存在，请先核对原位置。") }
                         receipt.pendingPath = target.path
                         try ReceiptDatabase.shared.recoveryState(receipt, directory: directory)
                         try FileManager.default.moveItem(at: source, to: target)
+                        moved = true
                         var committed = receipt; committed.pendingPath = nil
                         try ReceiptDatabase.shared.recoveryState(committed, directory: directory, restoredIndex: index)
                         receipt = committed; restored += 1
@@ -120,7 +141,9 @@ enum MaintenanceHistory {
                         failureCount += 1
                         if failures.count < 50 { failures.append(item.originalPath + "：" + error.localizedDescription) }
                         // A post-move persistence failure leaves pendingPath for reconciliation.
-                        if receipt.pendingPath != nil { break }
+                        if moved { break }
+                        receipt.pendingPath = nil
+                        try ReceiptDatabase.shared.recoveryState(receipt, directory: directory)
                     }
                 }
                 if receipt.pendingPath != nil { break }
@@ -132,7 +155,9 @@ enum MaintenanceHistory {
         let suffix = failureCount > failures.count ? "\n另有 \(failureCount - failures.count) 项失败，请分批核对。" : ""
         receipt.notes.append(failureCount == 0 ? "本次恢复 \(restored) 项。启动代理保持停止，请按需启动原软件。" : "本次恢复 \(restored) 项；部分项目未恢复：\n" + failures.joined(separator: "\n") + suffix)
         if receipt.notes.count > 50 { receipt.notes.removeFirst(receipt.notes.count - 50) }
-        receipt.state = receipt.pendingPath != nil ? "restoring" : failureCount == 0 ? "restored" : "partial_restore"
+        let totals = try ReceiptDatabase.shared.load(directory: directory, id: receipt.id).first
+        receipt.state = receipt.pendingPath != nil ? .restoring :
+            (failureCount == 0 && totals?.restoredCount == totals?.movedCount ? .restored : .partialRestore)
         try ReceiptDatabase.shared.recoveryState(receipt, directory: directory)
         return try detail(receipt.id, directory: directory) ?? receipt
     }

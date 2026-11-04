@@ -46,7 +46,7 @@ final class TargetedCleanupModel: ObservableObject {
         let estimate = selectedBytes
         let outcome = await Task.detached(priority: .utility) { () -> RemovalReceipt in
             var receipt = RemovalReceipt(id: UUID(), date: Date(), title: "专项清理", appID: nil, files: [], failures: [], remaining: [], notes: [])
-            receipt.state = "running"; receipt.plannedPaths = chosen.flatMap { $0.urls.map(\.path) }; receipt.estimatedBytes = estimate
+            receipt.state = .running; receipt.plannedPaths = chosen.flatMap { $0.urls.map(\.path) }; receipt.estimatedBytes = estimate
             do {
                 try MaintenanceHistory.save(receipt)
                 for item in chosen {
@@ -58,7 +58,7 @@ final class TargetedCleanupModel: ObservableObject {
                         } }
                     catch { receipt.failures.append(item.name + "：" + error.localizedDescription); receipt.remaining.append(item.id) }
                 }
-                receipt.state = receipt.failures.isEmpty ? "completed" : "partial"
+                receipt.state = receipt.failures.isEmpty ? .completed : .partial
                 try MaintenanceHistory.save(receipt)
             } catch { receipt.failures.append("记录保存失败：" + error.localizedDescription) }
             return receipt
@@ -77,6 +77,7 @@ struct TargetedCleanupPage: View {
     @State private var attachmentLimit = 12
     var body: some View {
         PageHeading(title: "隐私与专项清理", subtitle: "按已安装应用生成缓存、浏览器隐私和聊天软件专项方案。")
+        CareNotice(message: $model.message)
         Card {
             Picker("类型", selection: $model.category) {
                 ForEach(CleanupCategory.allCases) { category in Text(category.rawValue).tag(category) }
@@ -163,7 +164,6 @@ struct TargetedCleanupPage: View {
                 }.padding(28).frame(width: 650).interactiveDismissDisabled(model.busy)
             }
             .sheet(item: $model.selectedAttachment) { root in AttachmentAnalysisSheet(root: root) }
-            .alert("专项清理", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) { Button("知道了") { model.message = nil } } message: { Text(model.message ?? "") }
     }
 }
 
@@ -174,6 +174,7 @@ struct AttachmentAnalysisSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack { Text(root.name).font(.title2.bold()); Spacer(); Button("关闭") { analysis.cancel(); dismiss() }.disabled(analysis.removing) }
+            CareNotice(message: $analysis.error)
             Text("请先退出微信 / QQ 再移动附件。下面列出最大的 500 个文件，默认不选中；不会处理聊天数据库。").foregroundStyle(.secondary)
             if analysis.running { HStack { ProgressView().controlSize(.small); Text(analysis.progressText); Spacer(); Button("停止") { analysis.cancel() } } }
             ScrollView {
@@ -202,7 +203,6 @@ struct AttachmentAnalysisSheet: View {
             }
             Button("取消", role: .cancel) {}
         } message: { Text("这些附件可能无法再次下载。移动后，原聊天中的图片、视频或文件可能无法打开。") }
-        .alert("聊天附件", isPresented: Binding(get: { analysis.error != nil }, set: { if !$0 { analysis.error = nil } })) { Button("知道了") { analysis.error = nil } } message: { Text(analysis.error ?? "") }
         .interactiveDismissDisabled(analysis.removing)
     }
 }

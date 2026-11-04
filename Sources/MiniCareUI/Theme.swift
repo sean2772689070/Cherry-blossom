@@ -2,25 +2,19 @@ import SwiftUI
 import AppKit
 import MiniCareCore
 
-/// A cherry-blossom palette shared by both on-demand frontends. The monitor never
+/// System semantic colors shared by both on-demand frontends. The monitor never
 /// links this module, so SwiftUI, image decoding and charts stay out of its loop.
 public enum CareTheme {
-    public static let accent = Color(nsColor: adaptive(light: 0xA23B64, dark: 0xF0A6BF))
-    public static let secondarySeries = Color(nsColor: adaptive(light: 0xAD728A, dark: 0xBB7C94))
-    public static let tertiarySeries = Color(nsColor: adaptive(light: 0xD8A6B9, dark: 0x88546A))
-    public static let canvas = Color(nsColor: adaptive(light: 0xFFFCFD, dark: 0x20191D))
-    public static let surface = Color(nsColor: adaptive(light: 0xFBF1F5, dark: 0x2D2228))
-    public static let inset = Color(nsColor: adaptive(light: 0xF3DFE8, dark: 0x432D38))
-    public static let sidebar = Color(nsColor: adaptive(light: 0xF8EDF2, dark: 0x291E24))
-    public static let inverse = Color(nsColor: adaptive(light: 0xFFFFFF, dark: 0x29151F))
+    public static let accent = Color.accentColor
+    public static let secondarySeries = Color.teal
+    public static let tertiarySeries = Color.orange
+    public static let canvas = Color(nsColor: .windowBackgroundColor)
+    public static let surface = Color(nsColor: .controlBackgroundColor)
+    public static let inset = Color(nsColor: .quaternaryLabelColor).opacity(0.35)
+    public static let sidebar = Color(nsColor: .windowBackgroundColor)
+    public static let inverse = Color.white
     public static let line = Color(nsColor: .separatorColor).opacity(0.65)
     public static let radius: CGFloat = 12
-    private static func adaptive(light: UInt32, dark: UInt32) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let color = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-            return NSColor(srgbRed: Double((color >> 16) & 255) / 255, green: Double((color >> 8) & 255) / 255, blue: Double(color & 255) / 255, alpha: 1)
-        }
-    }
 }
 
 public struct CareSymbol: View {
@@ -78,8 +72,9 @@ public struct CarePrimaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(CareTheme.inverse).frame(maxWidth: .infinity, minHeight: 36)
-            .background(CareTheme.accent.opacity(enabled ? configuration.isPressed ? 0.75 : 1 : 0.35), in: RoundedRectangle(cornerRadius: 9))
+            .foregroundStyle(.white).frame(maxWidth: .infinity, minHeight: 36)
+            .background(CareTheme.accent.opacity(configuration.isPressed ? 0.75 : 1), in: RoundedRectangle(cornerRadius: 9))
+            .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.85 : 1)
     }
 }
 
@@ -109,7 +104,10 @@ public struct CareMemoryComposition: View {
         }
     }
     private func part(_ bytes: UInt64, color: Color, width: CGFloat) -> some View {
-        color.frame(width: max(0, (width - 3) * min(1, Double(bytes) / Double(total))))
+        // VM counters are read independently and can briefly sum above physical
+        // memory. Preserve their proportions without overflowing/clipping the bar.
+        let observed = memory.map { Double($0.app) + Double($0.wired) + Double($0.compressed) + Double($0.cached) } ?? 0
+        return color.frame(width: max(0, width - 3) * Double(bytes) / max(Double(total), observed))
     }
     private func key(_ text: String, _ color: Color) -> some View {
         HStack(spacing: 4) { RoundedRectangle(cornerRadius: 1).fill(color).frame(width: 5, height: 5); Text(text) }
@@ -125,4 +123,24 @@ public struct CareSurface<Content: View>: View {
             .padding(padding).frame(maxWidth: .infinity, alignment: .leading)
             .background(CareTheme.surface, in: RoundedRectangle(cornerRadius: CareTheme.radius))
     }
+}
+
+/// One system-rendered glass surface for transient controls; content cards stay
+/// opaque. No custom shaders, animated blurs or additional display timers.
+public struct CareGlass: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let radius: CGFloat
+    public func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(CareTheme.canvas, in: RoundedRectangle(cornerRadius: radius))
+        } else if #available(macOS 26.0, *) {
+            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius))
+        } else {
+            content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: radius))
+        }
+    }
+}
+
+extension View {
+    public func careGlass(radius: CGFloat = 16) -> some View { modifier(CareGlass(radius: radius)) }
 }

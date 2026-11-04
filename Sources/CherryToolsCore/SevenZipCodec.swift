@@ -45,7 +45,8 @@ public enum SevenZipCodec {
         }
         try input.fileHandleForWriting.close()
         let deadline = ProcessInfo.processInfo.systemUptime + 1800
-        var diskCheck = 0.0
+        let outputMonitor = writeRoot.map { ArchiveOutputMonitor($0) }
+        defer { outputMonitor?.cancel() }
         func stop() {
             if process.isRunning { process.terminate() }
             if finished.wait(timeout: .now() + 0.5) == .timedOut && process.isRunning { kill(process.processIdentifier, SIGKILL) }
@@ -57,12 +58,10 @@ public enum SevenZipCodec {
             do { try ArchiveResourceBudget.shared.check() } catch { stop(); throw error }
             if mc_process_footprint(process.processIdentifier) > 512 * 1024 * 1024 { stop(); throw FinderToolError("归档引擎超过 512 MiB 运行预算，已停止并保留原文件。请使用更小的归档或降低字典大小。") }
             if (try? log.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 > 32_000_000 { stop(); throw FinderToolError("归档条目或诊断输出过多。") }
-            if let writeRoot, now >= diskCheck {
-                diskCheck = now + 2
-                do { try checkOutput(writeRoot) } catch { stop(); throw error }
-            }
+            do { try outputMonitor?.poll(now: now) } catch { stop(); throw error }
         }
         process.waitUntilExit(); try output.synchronize()
+        outputMonitor?.cancel()
         let inputLog = try FileHandle(forReadingFrom: log); defer { try? inputLog.close() }
         let length = try inputLog.seekToEnd(); try inputLog.seek(toOffset: length > 4096 ? length - 4096 : 0)
         let text = String(decoding: try inputLog.readToEnd() ?? Data(), as: UTF8.self)
@@ -71,21 +70,24 @@ public enum SevenZipCodec {
             if text.contains("Missing volume") || text.contains("Unexpected end") { throw FinderToolError("归档损坏或分卷不完整，请将全部分卷放在同一文件夹，从第一卷打开。") }
             throw FinderToolError("归档处理失败：" + String(text.suffix(1800)))
         }
+        if let writeRoot { try checkOutput(writeRoot) }
         if let consume { try inputLog.seek(toOffset: 0); try consume(inputLog) }
         return text
     }
-    private static func checkOutput(_ root: URL) throws {
+    static func checkOutput(_ root: URL, stopped: () -> Bool = { Task.isCancelled }, progress: ArchiveProgress? = ArchiveActivity.progress) throws {
         if let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage, free < 256 * 1024 * 1024 { throw FinderToolError("磁盘剩余空间不足，已停止解压。") }
-        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]) else { throw FinderToolError("无法核对临时输出。") }
+        var traversalError: Error?
+        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey], errorHandler: { _, error in traversalError = error; return false }) else { throw FinderToolError("无法核对临时输出。") }
         var bytes: Int64 = 0, count = 0
         for case let file as URL in walker {
-            try Task.checkCancellation(); count += 1
+            if stopped() { throw CancellationError() }; count += 1
             let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
             guard values.isSymbolicLink != true else { throw FinderToolError("临时输出出现链接，已停止。") }
             if values.isRegularFile == true { bytes += Int64(values.fileSize ?? 0) }
             guard count <= 100000, bytes <= 50_000_000_000 else { throw FinderToolError("实际展开超过 100,000 项或 50 GB，已停止。") }
         }
-        ArchiveActivity.progress?.update(phase: "实际输出（周期核对）", bytes: bytes, items: count)
+        if let traversalError { throw traversalError }
+        progress?.update(phase: "实际输出（周期核对）", bytes: bytes, items: count)
     }
     private static func lines(_ handle: FileHandle, visit: (String) throws -> Void) throws {
         var pending = Data()

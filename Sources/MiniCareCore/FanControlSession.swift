@@ -30,7 +30,9 @@ public actor FanControlSession {
     public init(preferences: FanPreferences = .load(),
                 reloadPreferences: (@Sendable () -> FanPreferences)? = nil,
                 persist: @escaping @Sendable (FanRuntimeState) -> Void = { $0.save() },
-                request: @escaping @Sendable (String) -> PrivilegedResult = { PrivilegedOperations.request($0, timeout: 12) }) {
+                request: @escaping @Sendable (String) -> PrivilegedResult = {
+                    HelperInstaller.installationSupported ? PrivilegedOperations.request($0, timeout: 12) : PrivilegedResult(ok: false, message: HelperInstaller.unavailableReason, raw: "")
+                }) {
         self.preferences = preferences; self.request = request
         self.reloadPreferences = reloadPreferences; self.persist = persist
     }

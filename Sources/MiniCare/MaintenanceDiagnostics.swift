@@ -172,9 +172,9 @@ enum MaintenanceDiagnostics {
                 let externalRestore = try MaintenanceHistory.restore(externalReceipt, directory: history)
                 checks["external_volume_restore_succeeds"] = externalRestore.restoredCount == 1 && UninstallDiscovery.exists(externalPackage)
             }
-            checks["receipt_records_completion_and_estimate"] = receipt.state == "completed" && receipt.estimatedBytes != nil
+            checks["receipt_records_completion_and_estimate"] = receipt.state == .completed && receipt.estimatedBytes != nil
             var interrupted = RemovalReceipt(id: UUID(), date: Date(), title: "interrupted fixture", appID: nil, files: [], failures: [], remaining: [], notes: [])
-            interrupted.state = "running"; interrupted.pendingPath = pkg.path; interrupted.plannedPaths = [pkg.path]
+            interrupted.state = .running; interrupted.pendingPath = pkg.path; interrupted.plannedPaths = [pkg.path]
             try MaintenanceHistory.save(interrupted, directory: history)
             let recovered = MaintenanceHistory.load(directory: history).first { $0.id == interrupted.id }
             checks["interrupted_receipt_detected_without_repeating_removal"] = recovered?.interrupted == true && recovered?.pendingPath == pkg.path
@@ -182,7 +182,7 @@ enum MaintenanceDiagnostics {
             var selective = RemovalReceipt(id: UUID(), date: Date().addingTimeInterval(-3600), title: "selective restore", appID: nil, files: [], failures: [], remaining: [], notes: [])
             let selectiveA = root.appendingPathComponent("restore-a.txt"), selectiveB = root.appendingPathComponent("restore-b.txt")
             try file(selectiveA, "first"); try file(selectiveB, "second")
-            selective.state = "running"
+            selective.state = .running
             try MaintenanceHistory.moveToTrash(selectiveA, kind: .file, receipt: &selective, directory: history)
             try MaintenanceHistory.moveToTrash(selectiveB, kind: .file, receipt: &selective, directory: history)
             cleanup += selective.files.compactMap { $0.trashPath }.map { URL(fileURLWithPath: $0) }
@@ -194,7 +194,7 @@ enum MaintenanceDiagnostics {
             // A large synthetic journal exercises incremental writes and summary paging.
             // No user file is moved by this scale check.
             var scale = RemovalReceipt(id: UUID(), date: Date().addingTimeInterval(-86400), title: "incremental-scale", appID: nil, files: [], failures: [], remaining: [], notes: [])
-            scale.state = "running"
+            scale.state = .running
             let scaleStart = ProcessInfo.processInfo.systemUptime
             try MaintenanceHistory.save(scale, directory: history)
             let stamp = MaintenanceIdentity(pkg)!
@@ -202,7 +202,7 @@ enum MaintenanceDiagnostics {
                 scale.files.append(TrashedEntry(originalPath: root.appendingPathComponent("synthetic-\(index)").path, trashPath: nil, identity: stamp, kind: .file, agentLabel: nil))
                 try MaintenanceHistory.save(scale, directory: history)
             }
-            scale.state = "completed"; try MaintenanceHistory.save(scale, directory: history)
+            scale.state = .completed; try MaintenanceHistory.save(scale, directory: history)
             let summaries = try MaintenanceHistory.summaries(directory: history)
             let summary = summaries.first { $0.id == scale.id }
             checks["large_history_summary_does_not_decode_file_array"] = summary?.files.isEmpty == true && summary?.movedCount == 2000

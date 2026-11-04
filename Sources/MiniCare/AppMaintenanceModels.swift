@@ -82,6 +82,21 @@ struct MaintenanceScan: Sendable {
     var cancelled = false
 }
 
+enum MaintenanceState: String, Codable, Sendable {
+    case running, completed, partial, restoring, restored
+    case partialRestore = "partial_restore"
+    var title: String {
+        switch self {
+        case .running: "处理中"
+        case .completed: "处理完成"
+        case .partial: "部分完成"
+        case .restoring: "恢复待核对"
+        case .restored: "全部恢复"
+        case .partialRestore: "部分恢复"
+        }
+    }
+}
+
 struct RemovalReceipt: Identifiable, Codable, Sendable {
     let id: UUID
     let date: Date
@@ -91,7 +106,7 @@ struct RemovalReceipt: Identifiable, Codable, Sendable {
     var failures: [String]
     var remaining: [String]
     var notes: [String]
-    var state: String? = nil
+    var state: MaintenanceState? = nil
     var pendingPath: String? = nil
     var plannedPaths: [String]? = nil
     var estimatedBytes: Int64? = nil
@@ -100,7 +115,7 @@ struct RemovalReceipt: Identifiable, Codable, Sendable {
     var totalRecoverable: Int? = nil
     var isSummary: Bool { totalFiles != nil }
     var movedCount: Int { totalFiles ?? files.count }
-    var interrupted: Bool { state == "running" || state == "restoring" }
+    var interrupted: Bool { state == .running || state == .restoring }
     var restoredCount: Int { totalRestored ?? files.filter { $0.restored }.count }
     var recoverableCount: Int { totalRecoverable ?? files.filter { !$0.restored && $0.trashPath != nil }.count }
 }

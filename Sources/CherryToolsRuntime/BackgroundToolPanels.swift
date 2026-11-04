@@ -13,10 +13,7 @@ import MiniCareUI
         }
     }
     public static func show(_ route:String) {
-        if route != "archives" {
-            let app=URL(fileURLWithPath:route == "displays" ? "/Applications/BetterDisplay.app" : "/Applications/Tinycast.app")
-            NSWorkspace.shared.openApplication(at:app,configuration:NSWorkspace.OpenConfiguration());return
-        }
+        guard route == "archives" else { return }
         let key="archives"
         if panels[key] == nil {
             let panel=NSPanel(contentRect:NSRect(x:0,y:0,width:860,height:700),styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
@@ -33,7 +30,7 @@ import MiniCareUI
         var files:[URL]=[]
         for url in urls {
             if url.isFileURL { files.append(url) }
-            else if url.host == "tool", ["archives","productivity","displays"].contains(url.lastPathComponent) { BackgroundToolPanels.show(url.lastPathComponent) }
+            else if url.host == "tool", url.lastPathComponent == "archives" { BackgroundToolPanels.show(url.lastPathComponent) }
             else { FinderToolActions.handle(url) }
         }
         ArchiveCommands.openMany(files)

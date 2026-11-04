@@ -86,6 +86,7 @@ struct StartupPage: View {
     @State private var message: String?
     var body: some View {
         PageHeading(title: "启动项管理", subtitle: "查看启动代理与系统后台服务，按来源管理。")
+        CareNotice(message: $message)
         Card {
             HStack {
                 VStack(alignment: .leading, spacing: 6) {
@@ -132,9 +133,6 @@ struct StartupPage: View {
             }
             Button("取消", role: .cancel) { pending = nil }
         } message: { Text("可能影响该软件的同步、代理、更新或后台功能。文件会在用户 LaunchAgents 与Cherry blossom停用目录之间移动。") }
-        .alert("启动项管理", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-            Button("知道了") { message = nil }
-        } message: { Text(message ?? "") }
     }
     private func refresh() {
         guard !loading else { return }; loading = true

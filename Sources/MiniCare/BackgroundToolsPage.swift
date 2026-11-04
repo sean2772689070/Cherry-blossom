@@ -8,6 +8,7 @@ struct BackgroundToolsPage: View {
     @State private var message: String?
     var body: some View {
         PageHeading(title: "压缩与解压", subtitle: "独立后台队列处理文件，关闭主界面不会中断任务。")
+        CareNotice(message: $message)
         Card {
             Text("Finder 中一键压缩，双击归档直接解压。密码与压缩选项按需显示，结果保存在当前目录，重名自动编号。")
             Button("打开归档任务与选项") { ToolsBackgroundClient.show("archives") }
@@ -20,6 +21,5 @@ struct BackgroundToolsPage: View {
                 catch { message = error.localizedDescription }
             }
         } message: { Text("仅恢复仍由 Cherry blossom 管理且原应用存在的关联；已自行更改的关联会保留。") }
-        .alert("文件关联", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("知道了") { message = nil } } message: { Text(message ?? "") }
     }
 }

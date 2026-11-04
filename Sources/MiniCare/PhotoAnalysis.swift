@@ -4,7 +4,7 @@ import ImageIO
 import Vision
 import MiniCareCore
 
-private struct PhotoBudgetReached: Error {}
+
 
 enum PhotoAnalysis {
     private struct Candidate {
@@ -48,19 +48,31 @@ enum PhotoAnalysis {
         return request.results?.first as? VNFeaturePrintObservation
     }
 
-    static func scan(_ root: URL, progress: ScanProgress) throws -> AnalysisResult {
+    static func page(_ root: URL, progress: ScanProgress, after: String? = nil, limit: Int = 2000) throws -> (files: [AnalysisFile], next: String?, visited: Int, skipped: Int) {
+        let extensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp"]
+        let limit = min(2000, max(1, limit))
+        var first = BoundedTopK<AnalysisFile>(limit: limit + 1) { $0.url.path < $1.url.path }
+        let stats = try FileAnalysis.walk(root, progress: progress) { file in
+            if extensions.contains(file.url.pathExtension.lowercased()), after.map({ file.url.path > $0 }) ?? true { first.insert(file) }
+        }
+        let files = Array(first.sorted().prefix(limit))
+        return (files, first.count > limit ? files.last?.url.path : nil, stats.0, stats.1)
+    }
+
+    static func scan(_ root: URL, progress: ScanProgress, after: String? = nil, overlap: [AnalysisFile] = []) throws -> AnalysisResult {
         var result = AnalysisResult(root: root)
         var candidates: [Candidate] = []
         var buckets: [UInt16: [Int]] = [:]
         var neighbors: [[Int]] = []
         let features = NSCache<NSNumber, VNFeaturePrintObservation>()
         features.countLimit = 64
-        let extensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp", "bmp"]
         do {
-            let stats = try FileAnalysis.walk(root, progress: progress) { file in
-                result.visited += 1
-                guard extensions.contains(file.url.pathExtension.lowercased()) else { return }
-                guard candidates.count < 2000 else { result.limited = true; throw PhotoBudgetReached() }
+            let batch = try page(root, progress: progress, after: after)
+            result.visited = batch.visited; result.skipped = batch.skipped
+            result.nextPhotoPage = batch.next
+            result.photoOverlap = Array(batch.files.suffix(64))
+            for file in Array(overlap.suffix(64)) + batch.files {
+                try Task.checkCancellation()
                 do { try autoreleasepool {
                     guard let image = thumbnail(file.url), let hash = perceptualHash(image) else { result.skipped += 1; return }
                     guard FileIdentity(file.url) == file.identity else { result.skipped += 1; return }
@@ -68,9 +80,13 @@ enum PhotoAnalysis {
                     let bands = (0..<8).map { UInt16($0 << 8) | UInt16((hash >> ($0 * 8)) & 0xff) }
                     var potential = Set<Int>()
                     for band in bands { potential.formUnion(buckets[band] ?? []) }
-                    let matches = potential.sorted().filter { index in
+                    let matches = potential.filter { index in
                         let candidate = candidates[index]
                         return (candidate.fingerprint ^ hash).nonzeroBitCount <= 7 && abs(candidate.aspect - aspect) < 0.08
+                    }.sorted {
+                        let left = (candidates[$0].fingerprint ^ hash).nonzeroBitCount
+                        let right = (candidates[$1].fingerprint ^ hash).nonzeroBitCount
+                        return left == right ? candidates[$0].file.url.path < candidates[$1].file.url.path : left < right
                     }
                     var observation: VNFeaturePrintObservation?
                     var confirmed: [Int] = []
@@ -100,9 +116,7 @@ enum PhotoAnalysis {
                 } } catch is CancellationError { throw CancellationError() }
                 catch { result.skipped += 1 }
             }
-            result.visited = stats.0; result.skipped += stats.1
-        } catch is PhotoBudgetReached { result.limited = true }
-        catch is CancellationError { result.cancelled = true }
+        } catch is CancellationError { result.cancelled = true }
         // Greedy groups require a direct match to a fixed representative, avoiding
         // transitive A≈B≈C chains that might place dissimilar A and C together.
         var assigned = Set<Int>()

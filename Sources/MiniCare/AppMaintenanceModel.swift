@@ -93,10 +93,10 @@ final class AppMaintenanceModel {
         guard !preparing, !scanning, !busy else { return }
         guard !MaintenanceExecutor.running(app.bundleID) else { message = "请先退出 \(app.name)，再准备卸载。"; return }
         preparing = true
-        let apps = inventory
+        let apps = inventory, issues = inventoryIssues
         let token = UUID(); generation = token
         worker = Task {
-            let child = Task.detached(priority: .utility) { UninstallDiscovery.prepare(app, inventory: apps) }
+            let child = Task.detached(priority: .utility) { UninstallDiscovery.prepare(app, inventory: apps, inventoryIssues: issues) }
             let value = await withTaskCancellationHandler(operation: { await child.value }, onCancel: { child.cancel() })
             guard generation == token else { return }
             preparing = false

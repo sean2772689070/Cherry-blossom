@@ -5,7 +5,7 @@ import AppKit
 import MiniCareUI
 
 enum Page: String, CaseIterable, Identifiable {
-    case overview = "本机概览", fans = "风扇与散热", storage = "空间分析", files = "文件整理", cleanup = "垃圾清理", apps = "应用管理", startup = "启动项", privacy = "隐私与专项", custom = "本机定制", finder = "访达工具", input = "鼠标滚动", archives = "压缩与解压", integrations = "工具集成"
+    case overview = "本机概览", fans = "风扇与散热", storage = "空间分析", files = "文件整理", cleanup = "垃圾清理", apps = "应用管理", startup = "启动项", development = "开发环境", privacy = "隐私与专项", custom = "本机定制", finder = "访达工具", input = "鼠标滚动", archives = "压缩与解压"
     static func route(_ name: String) -> Page {
         switch name {
         case "fans": .fans
@@ -15,13 +15,11 @@ enum Page: String, CaseIterable, Identifiable {
         case "apps", "apps-history": .apps
         case "storage": .storage
         case "startup": .startup
+        case "development": .development
         case "privacy": .privacy
-        case "integrations": .integrations
         case "archives": .archives
         case "finder": .finder
         case "input": .input
-        case "displays": .integrations
-        case "productivity", "ai", "ai-window", "translate", "ocr", "text": .integrations
         default: .overview
         }
     }
@@ -35,51 +33,70 @@ enum Page: String, CaseIterable, Identifiable {
         case .cleanup: "sparkles"
         case .apps: "app.badge"
         case .startup: "power"
+        case .development: "terminal"
         case .privacy: "hand.raised"
         case .custom: "slider.horizontal.3"
         case .finder: "folder.badge.gearshape"
         case .input: "cursorarrow.motionlines"
         case .archives: "doc.zipper"
-        case .integrations: "square.stack.3d.up"
         }
     }
 }
 
 struct DashboardView: View {
     @EnvironmentObject var model: AppModel
+    @ObservedObject private var developmentOperations = DevelopmentOperationsModel.shared
     @State private var page: Page? = {
         if CommandLine.arguments.contains("--settings") { return .custom }
         if let index = CommandLine.arguments.firstIndex(of: "--page"), CommandLine.arguments.indices.contains(index + 1) { return Page.route(CommandLine.arguments[index + 1]) }
         return .overview
     }()
     @State private var showMaintenanceHistory = false
+    @State private var navigationQuery = ""
+    private let groups: [(String, [Page])] = [
+        ("监控", [.overview, .fans]),
+        ("存储", [.storage, .files, .cleanup, .privacy]),
+        ("应用与开发", [.apps, .startup, .development]),
+        ("效率工具", [.finder, .input, .archives]),
+        ("偏好设置", [.custom])
+    ]
     var body: some View {
         NavigationSplitView {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 9) {
-                    CareBrand(size: 35)
-                    Text("Cherry blossom").font(.system(size: 14, weight: .semibold))
-                }.padding(.horizontal, 18).padding(.top, 18).padding(.bottom, 16)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 3) {
-                        sidebarHeading("看状态")
-                        navRow(.overview); navRow(.fans)
-                        sidebarHeading("腾空间")
-                        ForEach([Page.storage, .files, .cleanup, .privacy]) { navRow($0) }
-                        sidebarHeading("管应用")
-                        ForEach([Page.apps, .startup]) { navRow($0) }
-                        sidebarHeading("效率工具")
-                        ForEach([Page.finder, .input, .archives, .integrations]) { navRow($0) }
-                        sidebarHeading("设置与权限")
-                        navRow(.custom)
-                    }.padding(.horizontal, 10)
-                }.scrollIndicators(.hidden)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("\(model.snapshot.memoryTotal / 1_073_741_824) GB · 原生系统监控").font(.system(size: 11, weight: .medium))
-                    Text("本机处理，按需运行").font(.system(size: 11))
-                }.foregroundStyle(.secondary).padding(20)
-            }.background(CareTheme.sidebar).navigationSplitViewColumnWidth(min: 190, ideal: 205, max: 250)
+            List(selection: $page) {
+                ForEach(groups, id: \.0) { group in
+                    let items = group.1.filter { navigationQuery.isEmpty || $0.rawValue.localizedCaseInsensitiveContains(navigationQuery) }
+                    if !items.isEmpty {
+                        Section(group.0) {
+                            ForEach(items) { item in
+                                Label(item.rawValue, systemImage: item.icon).tag(item)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .overlay {
+                if !navigationQuery.isEmpty && !Page.allCases.contains(where: { $0.rawValue.localizedCaseInsensitiveContains(navigationQuery) }) {
+                    VStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass").font(.title2).accessibilityHidden(true)
+                        Text("没有匹配的功能").font(.callout)
+                        Button("清除搜索") { navigationQuery = "" }.buttonStyle(.borderless)
+                    }.foregroundStyle(.secondary).padding(16)
+                }
+            }
+            .searchable(text: $navigationQuery, prompt: "查找功能")
+            .navigationTitle("Cherry blossom")
+            .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 270)
+            .safeAreaInset(edge: .bottom) {
+                if developmentOperations.activeCount > 0 {
+                    Button { page = .development } label: {
+                        Label("\(developmentOperations.activeCount) 项后台任务", systemImage: "arrow.down.circle")
+                            .font(.callout).frame(maxWidth: .infinity).padding(12)
+                    }.buttonStyle(.plain).background(.bar)
+                }
+            }
         } detail: {
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     switch page ?? .overview {
@@ -90,19 +107,38 @@ struct DashboardView: View {
                     case .cleanup: SafeJunkPage()
                     case .apps: AppMaintenancePage(showHistory: showMaintenanceHistory)
                     case .startup: StartupPage()
+                    case .development: DeveloperEnvironmentsPage()
                     case .privacy: TargetedCleanupPage()
                     case .custom: CustomPage()
                     case .finder: FinderToolsPage()
                     case .input: InputToolsPage()
                     case .archives: BackgroundToolsPage(kind:"archives")
-                    case .integrations: IntegrationsPage()
                     }
                 }.padding(26).frame(maxWidth: 1200, alignment: .leading)
             }.background(CareTheme.canvas).id(page)
+            .navigationTitle((page ?? .overview).rawValue)
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if developmentOperations.activeCount > 0 {
+                        Button { page = .development } label: { Label("后台任务", systemImage: "arrow.down.circle") }
+                            .help("查看开发环境后台任务")
+                    }
+                    Button {
+                        DistributedNotificationCenter.default().postNotificationName(Notification.Name("local.sean.MiniCare.showQuickPanel"), object: nil, userInfo: nil, deliverImmediately: true)
+                    } label: { Label("快速面板", systemImage: "menubar.rectangle") }
+                    .help("打开快速面板")
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("local.sean.MiniCare.developmentReview"))) { _ in
+                if page == .development { proxy.scrollTo("development-review", anchor: .top) }
+            }
+            }
         }
         .tint(CareTheme.accent)
+        .task { developmentOperations.start() }
         .onAppear { model.telemetryVisible = page == .overview || page == .fans }
         .onChange(of: page) { _, value in
+            if value != .apps { showMaintenanceHistory = false }
             model.telemetryVisible = value == .overview || value == .fans
             if value == .custom { Task { await model.refresh() } }
         }
@@ -114,23 +150,9 @@ struct DashboardView: View {
             }
         }
         .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("local.sean.MiniCare.showSettings"))) { _ in page = .custom }
-        .alert("操作结果", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
-            Button("知道了") { model.message = nil }
-        } message: { Text(model.message ?? "") }
-    }
-    private func sidebarHeading(_ title: String) -> some View {
-        Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-            .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 4)
-    }
-    private func navRow(_ item: Page) -> some View {
-        Button { showMaintenanceHistory = false; page = item } label: {
-            HStack(spacing: 10) {
-                Image(systemName: item.icon).font(.system(size: 15, weight: .regular)).frame(width: 20)
-                Text(item.rawValue).font(.system(size: 13, weight: page == item ? .semibold : .regular))
-                Spacer(minLength: 0)
-            }.padding(.horizontal, 10).frame(minHeight: 36).contentShape(Rectangle())
-                .background(page == item ? CareTheme.inset : .clear, in: RoundedRectangle(cornerRadius: 7))
-        }.buttonStyle(.plain).accessibilityAddTraits(page == item ? .isSelected : [])
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if model.message != nil { CareNotice(message: $model.message).padding(12).background(.bar) }
+        }
     }
 }
 
@@ -238,7 +260,8 @@ struct StoragePage: View {
 }
 
 func revealButton(_ url: URL) -> some View {
-    Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }.help("在访达中显示")
+    Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
+        .help("在访达中显示").accessibilityLabel("在访达中显示 \(url.lastPathComponent)")
 }
 
 
