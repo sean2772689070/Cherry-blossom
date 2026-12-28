@@ -8,6 +8,7 @@ import os
 import plistlib
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -58,6 +59,25 @@ def process_ids(bundle):
         pid, command = line.split(maxsplit=1)
         if command.startswith(prefix):
             yield int(pid)
+
+
+def copy_support(source, destination):
+    def runtime_sockets(directory, names):
+        return [name for name in names if (Path(directory) / name).is_socket()]
+
+    shutil.copytree(source, destination, symlinks=True, ignore=runtime_sockets)
+
+
+def stop_gpui(support):
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(1)
+            connection.connect(str(support / "telemetry.sock"))
+            connection.sendall(b"Q")
+            with connection.makefile("rb") as response:
+                return response.read(2) == b"ok"
+    except OSError:
+        return False
 
 
 def wait_for(predicate, seconds, why):
@@ -161,16 +181,27 @@ def main():
         run("/usr/bin/ditto", INSTALLED, backup / "Cherry blossom.app", timeout=120)
         if old_support.is_dir():
             run("/usr/bin/ditto", old_support, backup / "MiniCare data", timeout=180)
-        if new_support.is_dir():
-            run("/usr/bin/ditto", new_support, backup / "GPUI data before upgrade", timeout=180)
 
         had_fan_service = old_native and app_request(old, "--privileged", "FAN STATUS").startswith("OK ")
         interrupted = True
-        if old_native:
-            run(old, "--quit-all")
+        quit_requested = (
+            run(old, "--quit-all", check=False, capture=True, timeout=20).returncode == 0
+            if old_native
+            else stop_gpui(new_support)
+        )
+        if quit_requested:
+            wait_for(
+                lambda: not any(
+                    "/CherryMonitor.app/" in run("/bin/ps", "-p", pid, "-o", "comm=", check=False,
+                                                    capture=True).stdout
+                    for pid in process_ids(INSTALLED)
+                ),
+                5,
+                "菜单栏组件未正常退出",
+            )
         if old_login:
             run(old, "--unregister-login")
-        if not old_native:
+        if not quit_requested:
             for pid in process_ids(INSTALLED):
                 try:
                     os.kill(pid, signal.SIGTERM)
@@ -193,9 +224,11 @@ def main():
                 print(app_request(old, "--privileged", "FAN AUTO"), flush=True)
             wait_for(lambda: "mode=auto " in app_request(old, "--privileged", "FAN STATUS"),
                      22, "旧风扇服务未确认系统自动模式")
+        # Capture the last committed WAL records after old workers have stopped.
         if old_support.is_dir():
-            # Capture the last committed WAL records after old workers have stopped.
             run("/usr/bin/ditto", old_support, backup / "MiniCare data", timeout=180)
+        if new_support.is_dir():
+            copy_support(new_support, backup / "GPUI data before upgrade")
         print(app_request(executable(staged), "--migrate-data"), flush=True)
         run(LSREGISTER, "-u", INSTALLED, check=False)
         switch(staged, INSTALLED)
