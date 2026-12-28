@@ -1,0 +1,66 @@
+mod maintenance;
+mod metrics;
+mod platform;
+mod store;
+mod ui;
+
+use std::{env, time::Duration};
+
+use anyhow::Result;
+use store::Store;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("Cherry blossom · {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut flags: Vec<_> = env::args().skip(1).collect();
+    let preview = flags.iter().any(|flag| flag == "--preview");
+    flags.retain(|flag| flag != "--preview");
+    if flags.is_empty()
+        && env::current_exe()?
+            .file_name()
+            .is_some_and(|name| name == "CherryPanel")
+    {
+        flags.push("--panel".into());
+    }
+    let store = Store::open(preview)?;
+    if flags.first().is_some_and(|flag| flag == "--diagnostics") {
+        let mut monitor = metrics::Collector::new()?;
+        monitor.poll(true, true);
+        std::thread::sleep(Duration::from_millis(1_050));
+        let state = monitor.poll(false, false);
+        let sample = state.history.back().copied().unwrap_or_default();
+        println!(
+            "CPU={} MEMORY={} RECEIVE={} TRANSMIT={} APPS={} VOLUMES={} CORES={}",
+            metrics::percentage(sample.cpu),
+            metrics::percentage(sample.memory),
+            metrics::transfer(sample.receive),
+            metrics::transfer(sample.transmit),
+            state.processes.len(),
+            state.volumes.len(),
+            state.cores.len()
+        );
+        return Ok(());
+    }
+    match flags.first().map(String::as_str) {
+        Some("--development-worker") => return maintenance::jobs::worker(&store),
+        Some("--development-check") => {
+            maintenance::jobs::daily_check(&store);
+            return Ok(());
+        }
+        _ => (),
+    }
+    let agent = flags.first().is_some_and(|flag| flag == "--agent")
+        || env::current_exe()?
+            .file_name()
+            .is_some_and(|name| name == "CherryMonitor");
+    if agent {
+        return platform::agent::run(store);
+    }
+    ui::run(store, flags);
+    Ok(())
+}

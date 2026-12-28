@@ -1,3 +1,0 @@
-import MiniCareSupport
-
-public typealias ToolConfigurationFile = MiniCareSupport.ConfigurationFile

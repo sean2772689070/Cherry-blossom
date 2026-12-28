@@ -1,104 +1,50 @@
 # Cherry blossom
 
-原生 macOS 系统监控与维护工具，使用 SwiftUI、AppKit、C 和系统框架，面向 Apple Silicon。最低 macOS 14，使用 Swift 6 工具链。
+Apple Silicon 上的系统监控和本地维护工具。桌面界面使用 GPUI Kit，系统菜单栏、Finder Sync、登录项、文件回收和硬件采样通过 Rust 接入 macOS。部署目标为 macOS 14。
 
-## 功能
+## 当前验收范围
 
-- 菜单栏显示 CPU、GPU、内存、磁盘、温度、风扇和网络速率，可调整顺序与刷新间隔。
-- 独立快速面板按需显示内存排行、硬件详情和趋势；关闭后退出面板进程。
-- 空间分析、大文件、旧文件、完整内容重复文件与相似照片，按需扫描并逐项预览。
-- 安全规则垃圾清理：默认不选择文件，确认后移到废纸篓，支持操作记录与恢复。
-- 应用发现、卸载预览、孤立残留、重复安装版本和安装包检查；支持已挂载的外接盘与自定义位置。
-- 开发环境按需检测：Python 由 uv 管理，其他受支持语言工具通过 mise 固定一个全局默认；核对登录 shell 的实际入口，预览后执行并复检。Rust 同步 rustup 默认，保留项目及系统依赖使用的其他版本。
-- 语言版本每日自动检查：区分 LTS、稳定和预览版，优先提示新的 LTS/稳定版；菜单栏显示待更新数量，系统允许时通知一次。升级继续使用原 mise/uv 管理来源，检测不会自动安装。
-- 语言与 mise/uv 本身可批量更新：页内确认后由独立后台队列执行，关闭主窗口仍继续；支持进度、失败重试、取消等待项和操作记录。管理工具沿用原 Homebrew 或独立安装来源更新。
-- 独立旧环境在受管替代环境通过复检后迁移清理；保留 Homebrew 依赖、Xcode、系统环境和项目数据，旧 Python 全局包迁入 uv 兼容虚拟环境。
-- Finder 新建文档、鼠标滚动和压缩解压由独立工具进程处理。7-Zip 编解码组件仅在归档任务期间启动。
-- 风扇系统自动、固定转速和温度曲线；自定义控制由签名权限助手执行，包含温度保护与心跳超时回退。
+这是独立工作树中的本地验收构建。GPUI 主窗口、快速面板和菜单栏交互已在 macOS 27.3 实测。macOS 14 是构建目标，实际运行一般验证需要对应系统。
 
-监控、前台和后台工具分离，扫描按需运行。硬件信息以系统实际提供的读数为准，不支持的传感器显示不可用。
+首发前还需补齐旧工具链迁移与依赖复核、应用卸载的完整关联项归属、访达可配置快捷项和永久删除，以及归档创建的加密与压缩参数。另需在签名环境实测 Finder 扩展、登录项、风扇服务和覆盖升级。当前 ZIP 使用 ad-hoc 签名。
 
-## 下载与自动发布
-
-安装包见 [Releases](https://github.com/sean2772689070/Cherry-blossom/releases)。当前提供 Apple Silicon（arm64）ZIP 和 SHA-256 校验文件；最低 macOS 14。
-
-公开安装包采用 ad-hoc 签名，未进行 Developer ID 签名或公证。风扇写入和需权限助手的缓存回收不可用；常规监控与文件分析不依赖权限助手。首次打开可能需要按 macOS 的安全提示处理，登录项与 Finder 扩展仍需系统批准。
-
-推送版本标签会自动运行测试、构建、签名校验和打包，全部通过后创建对应 Release：
+## 构建与运行
 
 ```sh
-git tag v0.12.1
-git push origin v0.12.1
+zsh scripts/package.zsh
 ```
 
-标签格式为 `vX.Y.Z`，也支持 `vX.Y.Z-rc.1` 等预发布标签。应用及组件版本从标签同步生成。Actions 中的 `Build and publish Release` 也可手动选择已有标签重试；已有 Release 的安装包不会被自动覆盖。
+构建锁定 Rust 1.101.0、GPUI Kit 1.2.0 和 Cargo.lock。需要 Xcode、Python 3 和 `make`。脚本生成本地应用和带 SHA-256 校验文件的 arm64 ZIP。
 
-## 构建与测试
+使用独立的数据目录查看构建结果：
 
 ```sh
-swift build -c release
-zsh scripts/verify-fan.sh
+'build/Cherry blossom.app/Contents/MacOS/CherryBlossom' --preview
 ```
 
-回归测试包含核心逻辑、应用维护/恢复/重复文件/照片分页/归档边界，以及无需实际硬件写入的 C 助手故障模拟；普通 PR 和发布流水线都会执行。
+预览模式提供真实采样和只读扫描，并将设置写入临时目录。可用 `--preview --agent` 启动单独的菜单栏入口。
 
-构建应用包需要 Xcode Command Line Tools、`make`、Python 3 和可用的本地代码签名证书：
+正式覆盖安装使用同一应用标识 `local.sean.MiniCare` 和路径 `/Applications/Cherry blossom.app`。启动新版前退出旧版的主程序和菜单栏组件。首次运行会在 `~/Library/Application Support/Cherry blossom/previous-v1/` 保留读取到的旧资料。数据库通过 SQLite 在线备份 API 读取，包括已提交的 WAL 记录。旧目录仍可用于回退。
+
+## 窗口与后台
+
+- 系统概览展示 CPU、内存、上下行速率和应用聚合排行。硬件页展示 GPU、温度、风扇、核心和本地卷，读不到的值用空值表示。
+- 菜单栏可以调整指标顺序、磁盘和更新周期。左键打开 GPUI 快速面板，右键显示系统菜单。
+- 扫描、归档和迁移在后台执行。更新队列可跨主窗口生命周期运行，保留状态和失败信息。可以取消等待项。
+- 清理预览默认不勾选。移到废纸篓之前会再次验证文件身份。恢复会重新验证来源，并拒绝覆盖已有文件。归档覆盖需要再次确认，完成后会保留同级备份。
+- 压缩支持 ZIP 和 7z。访达支持新建文档、路径复制、用指定应用打开、打开终端和切换隐藏状态。隐私页提供微信与 QQ 缓存和日志扫描，以及附件占用分析。
+- Finder Sync 和鼠标滚动需在 macOS 中分别授权。手动风扇控制需要签名服务和支持的硬件。默认由系统自动控制。
+
+## 签名
+
+默认使用 ad-hoc 签名，适用于本地验收。设置 `CHERRY_SIGN_IDENTITY` 与 `CHERRY_SIGN_TEAM` 可以使发布脚本包含以同一开发团队签名的风扇控制服务。风扇写入还受设备型号、转速上限、温度和控制租约约束。设置 `CHERRY_NOTARY_PROFILE` 后，打包脚本也会提交 Developer ID 签名的应用、附加已签发的公证票据，再重新生成 ZIP。公证凭据使用签名 Mac 钥匙串中的 notarytool 配置。 [Apple 公证说明](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
+
+## 验证
 
 ```sh
-MINICARE_SIGN_IDENTITY="Copy Local Development" zsh scripts/build-app.sh
-open "build/Cherry blossom.app"
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo test --locked --features fan-helper
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo clippy --locked --features fan-helper --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-`vendor/7zip` 随仓库提供对应源码及许可，打包时构建 Apple Silicon 编解码组件。签名身份可通过 `MINICARE_SIGN_IDENTITY` 指定。
-
-使用自定义签名证书时，需要同步调整 `Sources/MiniCarePrivilegedHelper/Info.plist`、`Sources/MiniCarePrivilegedHelper/main.c` 和 `scripts/build-app.sh` 中的信任要求，并重新构建。仅设置签名身份不会自动完成这一步。当前打包方式用于本地开发，未提供 Developer ID 公证分发包。
-
-本地更新使用 `zsh scripts/install-local.sh`。脚本先验证暂存应用，再备份旧版、撤销旧组件登记、替换并重新登记；`CHERRY_INSTALL_DIRECTORY` 可指定安装目录。
-
-## 本机路径配置
-
-可通过本机路径配置指定扫描位置和迁移目录。需要时将 [配置示例](config/local-paths.example.json) 复制到：
-
-```text
-~/Library/Application Support/MiniCare/local-paths.json
-```
-
-修改示例中的路径并重新启动应用：
-
-- `externalVolumePath`：选择扫描目录时的初始位置；未配置时使用用户主目录。
-- `externalCodePath`：空间分析页的代码目录快捷入口；目录存在时显示。
-- `storageMigrationPath`：已确认的用户数据迁移根目录。仅接受该根目录下与原用户目录相同的相对路径，不跟随任意符号链接。未配置或配置无效时停用迁移路径支持。
-
-这些字段均可省略。普通已挂载外接盘的容量显示和应用发现不依赖此文件。
-
-## 数据与操作边界
-
-- 监控与文件扫描在本机执行，不上传扫描内容。开发环境检测调用本机 mise、uv、rustup 与 Homebrew；版本更新检查联网查询管理器与官方发布元数据，用户确认的版本设置可能下载工具链。不提供在线翻译。
-- 清理前提供预览，重新核对路径与文件身份；默认不选择垃圾、重复文件或照片。清理规则排除文档、下载、照片库、聊天数据库、项目和备份。
-- 普通清理移到废纸篓，操作记录支持在身份未变化且原位置无冲突时恢复；清空废纸篓后无法通过记录恢复。Finder 的永久删除是单独的显式确认操作。
-- 卸载基于已识别的归属证据；共享数据、运行中的应用、系统组件和权限不足的内容会保留或提示后续处理。
-- APFS 克隆、硬链接、快照和权限会影响空间统计与实际释放量。相似照片需要人工核对。
-- 温度与风扇依赖可用 SMC 接口；自定义风扇目标最高 4200 RPM，系统自动控制不受此上限约束。
-- 偏好和操作记录位于 `~/Library/Application Support/MiniCare/`。关闭主窗口保留后台；菜单栏“彻底退出”结束各组件。
-
-## 优化与功能边界
-
-- 开发环境管理委托本机 mise、uv 和 rustup；不接管包管理器，不自动卸载工具链。入口被 PATH 覆盖时，可在预览后备份并修复 zsh 启动配置；写入仅维护专属区块，完成后复检。Finder、鼠标及归档均为本软件自身能力。
-- 清理逐项检查当前用户进程，使用原生接口，不为每个文件启动 `ps`；读数不可确认时保留文件。
-- 卸载与孤立残留在执行前重新读取完整应用清单；不可读位置、离线目录或共享嵌入组件会阻止不确定的数据移除。
-- 恢复支持部分完成、冲突保留及移动后尚未提交记录的中断核对；清理暂存记录按阶段与废纸篓回执核对。
-- 照片每批最多2,000张，可继续下一批，保留前一批末尾64张交叉比较；跨批远距离相似内容仍可能漏检，必须人工核对。
-- 核心详情按前台连接需求采集，核心详情与GPU最多每5秒更新；硬件明确报告无风扇时不持续重连。
-- 归档目录检查与取消/内存/超时监控分开运行，结束前完整校验；资源预算仍为软件观察的软限制。
-
-完整实施和验收边界见 [优化实施记录](docs/OPTIMIZATION-20261101.md)。
-
-## 技术文档
-
-- [垃圾清理规则与执行边界](docs/SAFE-JUNK-CLEANUP-20261030.md)
-- [开发环境管理与验证边界](docs/DEVELOPMENT-ENVIRONMENTS.md)
-- [风扇控制设计](docs/FAN-CONTROL-DESIGN.md)
-- [全功能优化实施索引](docs/COMPREHENSIVE-IMPLEMENTATION-20261029.md)
-- [2026-11-05 深度优化验收记录](docs/OPTIMIZATION-20261105.md)
-
-历史性能数字只代表对应测试条件下的测量，不是所有设备或负载的保证。
+界面采用按作用分组的边栏，以及适合实时数据与密集表格的布局。开发参考 [Argus](https://gpui-kit.com/apps/argus/)、[GPUI Kit App Stories](https://gpui-kit.com/apps/)、[Design Guides](https://gpui-kit.com/docs/design-guides/) 和 [Coding Guides](https://gpui-kit.com/docs/coding-guides/)。

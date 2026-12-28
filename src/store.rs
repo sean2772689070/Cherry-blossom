@@ -1,0 +1,460 @@
+use std::{
+    env, fs,
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, backup::Backup};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Store {
+    pub home: PathBuf,
+    pub data: PathBuf,
+    pub preview: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Metric {
+    Cpu,
+    Memory,
+    Network,
+    Disk,
+    Gpu,
+    Temperature,
+    Fan,
+}
+
+impl Metric {
+    pub const ALL: [Self; 7] = [
+        Self::Cpu,
+        Self::Memory,
+        Self::Network,
+        Self::Disk,
+        Self::Gpu,
+        Self::Temperature,
+        Self::Fan,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Cpu => "处理器",
+            Self::Memory => "内存",
+            Self::Network => "网络",
+            Self::Disk => "磁盘",
+            Self::Gpu => "图形处理器",
+            Self::Temperature => "温度",
+            Self::Fan => "风扇",
+        }
+    }
+
+    pub fn abbreviation(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Memory => "MEM",
+            Self::Network => "NET",
+            Self::Disk => "SSD",
+            Self::Gpu => "GPU",
+            Self::Temperature => "TEMP",
+            Self::Fan => "RPM",
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Preferences {
+    pub metrics: Vec<Metric>,
+    pub interval: f64,
+    pub disk_path: PathBuf,
+    pub show_labels: bool,
+    pub separators: bool,
+    pub maximum_width: f64,
+    pub mouse: Mouse,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            metrics: vec![Metric::Cpu, Metric::Memory, Metric::Network],
+            interval: 2.0,
+            disk_path: "/System/Volumes/Data".into(),
+            show_labels: true,
+            separators: true,
+            maximum_width: 320.,
+            mouse: Mouse::default(),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Mouse {
+    pub enabled: bool,
+    pub reverse_horizontal: bool,
+    pub reverse_vertical: bool,
+    pub smooth_horizontal: bool,
+    pub smooth_vertical: bool,
+    pub speed: f64,
+    pub excluded_bundle_ids: Vec<String>,
+}
+
+impl Default for Mouse {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reverse_horizontal: false,
+            reverse_vertical: true,
+            smooth_horizontal: false,
+            smooth_vertical: false,
+            speed: 1.0,
+            excluded_bundle_ids: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviousMonitor {
+    order: Option<Vec<Metric>>,
+    enabled: Option<Vec<Metric>>,
+    interval: Option<f64>,
+    disk_path: Option<PathBuf>,
+    show_labels: Option<bool>,
+    separators: Option<bool>,
+    maximum_width: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct PreviousCompanion {
+    mouse: Mouse,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct Migration {
+    pub saved: Vec<String>,
+    pub issues: Vec<String>,
+}
+
+impl Store {
+    pub fn open(preview: bool) -> Result<Self> {
+        let home = env::home_dir().context("无法读取用户主目录")?;
+        let data = if preview {
+            let path =
+                env::temp_dir().join(format!("cherry-preview-{}", unsafe { libc::getuid() }));
+            create_private_dir(&path)?;
+            path
+        } else {
+            let path = home.join("Library/Application Support/Cherry blossom");
+            create_private_dir(&path)?;
+            path
+        };
+        Ok(Self {
+            home,
+            data,
+            preview,
+        })
+    }
+
+    pub fn preferences(&self) -> Preferences {
+        read_json(&self.data.join("preferences.json")).unwrap_or_default()
+    }
+
+    pub fn save_preferences(&self, preferences: &Preferences) -> Result<()> {
+        write_json(&self.data.join("preferences.json"), preferences)
+    }
+
+    pub fn migrate(&self) -> Result<Migration> {
+        if self.preview {
+            return Ok(Migration::default());
+        }
+        let report_path = self.data.join("migration-v1.json");
+        if report_path.exists() {
+            return read_json(&report_path);
+        }
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.data.join("migration.lock"))?;
+        use std::os::fd::AsRawFd;
+        // The open file holds the lock for the duration of the import.
+        ensure!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0,
+            "无法锁定迁移"
+        );
+        if report_path.exists() {
+            return read_json(&report_path);
+        }
+
+        let previous = self.home.join("Library/Application Support/MiniCare");
+        if !previous.exists() {
+            return Ok(Migration::default());
+        }
+        ensure!(
+            previous.symlink_metadata()?.file_type().is_dir(),
+            "旧数据目录必须是普通目录"
+        );
+        let backup = self.data.join("previous-v1");
+        create_private_dir(&backup)?;
+
+        let mut report = Migration::default();
+        for entry in [
+            "monitor.json",
+            "fan.json",
+            "local-paths.json",
+            "Tools",
+            "JunkPending",
+            "RemovalHistory",
+            "Development",
+            "DeveloperEnvironments",
+            "TargetedCleanup",
+        ] {
+            preserve(
+                &previous.join(entry),
+                &backup.join(entry),
+                entry,
+                &mut report,
+            )?;
+        }
+
+        let preferences_path = self.data.join("preferences.json");
+        if !preferences_path.exists() {
+            let mut settings = Preferences::default();
+            if let Some(old) = import::<PreviousMonitor>(&backup, "monitor.json", &mut report) {
+                if let Some(enabled) = old.enabled {
+                    settings.metrics.clear();
+                    for metric in old
+                        .order
+                        .unwrap_or(Metric::ALL.into())
+                        .into_iter()
+                        .chain(Metric::ALL)
+                    {
+                        if enabled.contains(&metric) && !settings.metrics.contains(&metric) {
+                            settings.metrics.push(metric);
+                        }
+                    }
+                    if settings.metrics.is_empty() {
+                        settings.metrics.push(Metric::Cpu);
+                    }
+                }
+                settings.interval = old.interval.unwrap_or(2.).clamp(1., 10.);
+                settings.disk_path = old.disk_path.unwrap_or(settings.disk_path);
+                settings.show_labels = old.show_labels.unwrap_or(settings.show_labels);
+                settings.separators = old.separators.unwrap_or(settings.separators);
+                settings.maximum_width = old
+                    .maximum_width
+                    .unwrap_or(settings.maximum_width)
+                    .clamp(120., 800.);
+            }
+            if let Some(old) =
+                import::<PreviousCompanion>(&backup, "Tools/companion.json", &mut report)
+            {
+                settings.mouse = old.mouse;
+                settings.mouse.speed = settings.mouse.speed.clamp(0.1, 5.0);
+            }
+            self.save_preferences(&settings)?;
+        }
+        write_json(&report_path, &report)?;
+        Ok(report)
+    }
+}
+
+fn import<T: DeserializeOwned>(backup: &Path, name: &str, report: &mut Migration) -> Option<T> {
+    let path = backup.join(name);
+    if !path.exists() {
+        return None;
+    }
+    match read_json(&path) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            report.issues.push(format!("{name} · {error:#}"));
+            None
+        }
+    }
+}
+
+fn preserve(old: &Path, new: &Path, name: &str, report: &mut Migration) -> Result<()> {
+    let metadata = match old.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_dir() {
+        create_private_dir(new)?;
+        for child in fs::read_dir(old)? {
+            let child = child?;
+            let filename = child.file_name();
+            if ["-wal", "-shm"]
+                .iter()
+                .any(|suffix| filename.to_string_lossy().ends_with(suffix))
+            {
+                continue;
+            }
+            preserve(
+                &child.path(),
+                &new.join(&filename),
+                &format!("{name}/{}", filename.to_string_lossy()),
+                report,
+            )?;
+        }
+    } else if metadata.is_file() {
+        if old
+            .extension()
+            .is_some_and(|extension| extension == "sqlite")
+        {
+            if !new.exists() {
+                let temporary = new.with_extension(format!("{}.sqlite", Uuid::new_v4()));
+                let source = Connection::open_with_flags(old, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .with_context(|| format!("无法读取旧数据库 {}", old.display()))?;
+                source.busy_timeout(Duration::from_secs(2))?;
+                let mut target = Connection::open(&temporary)
+                    .with_context(|| format!("无法创建迁移数据库 {}", temporary.display()))?;
+                Backup::new(&source, &mut target)?.run_to_completion(
+                    64,
+                    Duration::from_millis(10),
+                    None,
+                )?;
+                target
+                    .pragma_update(None, "journal_mode", "DELETE")
+                    .context("无法结束迁移数据库的 WAL 模式")?;
+                drop(target);
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+                fs::File::open(&temporary)?.sync_all()?;
+                fs::rename(temporary, new)?;
+            }
+        } else if !new.exists() {
+            let mut source = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(old)?;
+            let temporary = new.with_extension(format!("{}.tmp", Uuid::new_v4()));
+            let mut target = exclusive_file(&temporary)?;
+            io::copy(&mut source, &mut target)?;
+            target.sync_all()?;
+            fs::rename(temporary, new)?;
+        }
+        report.saved.push(name.to_owned());
+    } else {
+        report.issues.push(format!("{name} · 已跳过链接或特殊文件"));
+    }
+    Ok(())
+}
+
+pub fn create_private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let metadata = path.symlink_metadata()?;
+    use std::os::unix::fs::MetadataExt;
+    ensure!(
+        metadata.file_type().is_dir()
+            && metadata.uid() == unsafe { libc::getuid() }
+            && metadata.mode() & 0o077 == 0,
+        "数据目录需归当前用户独占: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn exclusive_file(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
+
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    ensure!(
+        source.metadata()?.is_file(),
+        "不是普通文件: {}",
+        path.display()
+    );
+    Ok(serde_json::from_reader(io::BufReader::new(source))?)
+}
+
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = exclusive_file(&temporary)?;
+        serde_json::to_writer_pretty(&mut file, value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::File::open(path.parent().context("目标缺少父目录")?)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_snapshots_wal_data_and_imports_preferences_only_once() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let old = home.join("Library/Application Support/MiniCare");
+        create_private_dir(&old.join("RemovalHistory"))?;
+        fs::write(
+            old.join("monitor.json"),
+            r#"{"enabled":["network","cpu"],"order":["network","cpu"],"interval":50}"#,
+        )?;
+        fs::write(old.join("RemovalHistory/untouched.json"), b"fixture")?;
+        std::os::unix::fs::symlink("/dev/null", old.join("RemovalHistory/ignored-link"))?;
+        let database = old.join("RemovalHistory/receipts.sqlite");
+        let writer = Connection::open(&database)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE receipt(id); INSERT INTO receipt VALUES(7);",
+        )?;
+        let store = Store {
+            home,
+            data: temp.path().join("new"),
+            preview: false,
+        };
+        create_private_dir(&store.data)?;
+        let report = store.migrate()?;
+        assert_eq!(store.preferences().metrics, [Metric::Network, Metric::Cpu]);
+        assert_eq!(store.preferences().interval, 10.);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("ignored-link"))
+        );
+        let old_copy = Connection::open_with_flags(
+            store
+                .data
+                .join("previous-v1/RemovalHistory/receipts.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let id: i64 = old_copy.query_row("SELECT id FROM receipt", [], |row| row.get(0))?;
+        assert_eq!(id, 7);
+        assert_eq!(
+            fs::read(old.join("RemovalHistory/untouched.json"))?,
+            b"fixture"
+        );
+        fs::write(old.join("monitor.json"), r#"{"enabled":["memory"]}"#)?;
+        assert_eq!(store.migrate()?.saved, report.saved);
+        assert_eq!(store.preferences().metrics, [Metric::Network, Metric::Cpu]);
+        Ok(())
+    }
+}
