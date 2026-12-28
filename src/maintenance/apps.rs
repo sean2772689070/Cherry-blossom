@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -104,21 +104,24 @@ fn application_roots(home: &Path) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-pub fn app_preferences_exclusive(
-    path: &Path,
-    bundle: &str,
-    home: &Path,
-    cancel: &Cancellation,
-) -> Result<bool> {
+struct Ownership {
+    ids: BTreeSet<String>,
+    shared: BTreeSet<String>,
+}
+
+fn ownership(app: &Path, home: &Path, cancel: &Cancellation) -> Result<Ownership> {
+    let ids = bundle_identifiers(app, cancel)?;
     let mut roots = application_roots(home)?;
     roots.extend([
         "/System/Applications".into(),
         "/System/Library/CoreServices".into(),
     ]);
-    if let Some(folder) = path.parent() {
+    if let Some(folder) = app.parent() {
         roots.push(folder.to_owned());
     }
-    let mut visited = 0;
+    let mut visited = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    let mut file_count = 0;
     for root in roots {
         let root = match root.canonicalize() {
             Ok(root) => root,
@@ -127,20 +130,19 @@ pub fn app_preferences_exclusive(
         };
         let mut entries = WalkDir::new(root)
             .min_depth(1)
-            .max_depth(5)
+            .max_depth(6)
             .follow_links(false)
             .same_file_system(true)
             .into_iter();
         while let Some(entry) = entries.next() {
             cancel.check()?;
             let entry = entry?;
-            visited += 1;
-            ensure!(visited <= 100_000, "应用归属扫描未能完整结束");
-            if entry.path() == path
-                || !entry
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            file_count += 1;
+            ensure!(file_count <= 200_000, "应用归属扫描未能完整结束");
+            if !entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
             {
                 continue;
             }
@@ -148,15 +150,214 @@ pub fn app_preferences_exclusive(
                 entries.skip_current_dir();
             }
             let candidate = entry.path().canonicalize()?;
-            if candidate != path
-                && let Some(other) = read_bundle(&candidate)
-                && other.bundle == bundle
-            {
-                return Ok(false);
+            if candidate != app && visited.insert(candidate.clone()) {
+                let other = bundle_identifiers(&candidate, cancel)?;
+                shared.extend(ids.intersection(&other).cloned());
             }
         }
     }
-    Ok(true)
+    Ok(Ownership { ids, shared })
+}
+
+fn bundle_identifiers(bundle: &Path, cancel: &Cancellation) -> Result<BTreeSet<String>> {
+    let main = read_bundle(bundle)
+        .with_context(|| format!("无法核实应用元数据 · {}", bundle.display()))?;
+    let mut ids = BTreeSet::from([main.bundle]);
+    for location in [
+        "PlugIns",
+        "XPCServices",
+        "Library/LoginItems",
+        "Library/LaunchServices",
+        "Library/SystemExtensions",
+        "Frameworks",
+        "Helpers",
+    ] {
+        let directory = bundle.join("Contents").join(location);
+        if !directory.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&directory)
+            .min_depth(1)
+            .max_depth(7)
+            .follow_links(false)
+        {
+            cancel.check()?;
+            let entry = entry?;
+            if !entry.file_type().is_dir()
+                || !entry.path().extension().is_some_and(|ext| {
+                    ["app", "appex", "xpc", "systemextension"]
+                        .iter()
+                        .any(|value| ext.eq_ignore_ascii_case(value))
+                })
+            {
+                continue;
+            }
+            if let Some(component) = read_bundle(entry.path()) {
+                ids.insert(component.bundle);
+            } else {
+                anyhow::bail!("无法核对应用的嵌入组件 · {}", entry.path().display());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+const ASSOCIATIONS: &[(&str, &str, &str)] = &[
+    ("Caches", "", "缓存"),
+    ("Caches", ".ShipIt", "更新缓存"),
+    ("Logs", "", "日志"),
+    ("Preferences", ".plist", "偏好设置"),
+    ("Saved Application State", ".savedState", "保存的窗口状态"),
+    ("Application Support", "", "应用支持数据"),
+    ("Containers", "", "沙盒容器"),
+    ("HTTPStorages", "", "网络存储"),
+    ("HTTPStorages", ".binarycookies", "网络 Cookie"),
+    ("HTTPStorages", ".binarycookies-wal", "网络 Cookie 日志"),
+    ("HTTPStorages", ".binarycookies-shm", "网络 Cookie 索引"),
+    ("WebKit", "", "WebKit 数据"),
+    ("Application Scripts", "", "应用脚本"),
+];
+
+fn valid_identifier(value: &str) -> bool {
+    value.contains('.')
+        && !value.starts_with('.')
+        && !value.starts_with("com.apple.")
+        && !value
+            .to_ascii_lowercase()
+            .starts_with("local.sean.minicare")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+}
+
+fn container_id(path: &Path) -> Option<String> {
+    if !path.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let info =
+        plist::Value::from_file(path.join(".com.apple.containermanagerd.metadata.plist")).ok()?;
+    info.as_dictionary()?
+        .get("MCMMetadataIdentifier")?
+        .as_string()
+        .map(str::to_owned)
+}
+
+fn related_assets(
+    home: &Path,
+    ids: &BTreeSet<String>,
+    cancel: &Cancellation,
+) -> Result<BTreeMap<PathBuf, (String, &'static str)>> {
+    let library = home.join("Library");
+    let mut assets = BTreeMap::new();
+    for id in ids.iter().filter(|id| valid_identifier(id)) {
+        for (folder, suffix, kind) in ASSOCIATIONS {
+            let path = library.join(folder).join(format!("{id}{suffix}"));
+            if path.symlink_metadata().is_ok() {
+                assets.insert(path, (id.to_owned(), *kind));
+            }
+        }
+    }
+    for (folder, title) in [
+        ("Containers", "沙盒容器"),
+        ("Preferences/ByHost", "本机偏好"),
+    ] {
+        let Ok(entries) = fs::read_dir(library.join(folder)) else {
+            continue;
+        };
+        for entry in entries {
+            cancel.check()?;
+            let entry = entry?;
+            let id = if folder == "Containers" {
+                container_id(&entry.path())
+            } else {
+                let file = entry.file_name();
+                file.to_str()
+                    .and_then(|name| name.strip_suffix(".plist"))
+                    .and_then(|name| name.rsplit_once('.'))
+                    .filter(|(_, uuid)| uuid::Uuid::parse_str(uuid).is_ok())
+                    .map(|(id, _)| id.to_owned())
+            };
+            if let Some(id) = id.filter(|id| valid_identifier(id) && ids.contains(id)) {
+                assets.insert(entry.path(), (id, title));
+            }
+        }
+    }
+    Ok(assets)
+}
+
+pub(super) fn validate_asset(
+    asset: &Path,
+    app: &Path,
+    id: &str,
+    home: &Path,
+    cancel: &Cancellation,
+) -> Result<bool> {
+    if running(app)? || system_components(app, &bundle_identifiers(app, cancel)?).is_some() {
+        return Ok(false);
+    }
+    let owners = ownership(app, home, cancel)?;
+    if !owners.ids.contains(id) || owners.shared.contains(id) {
+        return Ok(false);
+    }
+    Ok(related_assets(home, &BTreeSet::from([id.to_owned()]), cancel)?.contains_key(asset))
+}
+
+pub(super) fn may_remove_application(app: &Path, cancel: &Cancellation) -> Result<bool> {
+    Ok(!running(app)? && system_components(app, &bundle_identifiers(app, cancel)?).is_none())
+}
+
+fn system_components(app: &Path, ids: &BTreeSet<String>) -> Option<String> {
+    if ["Library/SystemExtensions", "Library/Extensions"]
+        .iter()
+        .any(|folder| {
+            fs::read_dir(app.join("Contents").join(folder))
+                .is_ok_and(|mut entries| entries.next().is_some())
+        })
+    {
+        return Some("应用包含系统扩展，需要按原厂流程停用".into());
+    }
+    for directory in ["/Library/LaunchDaemons", "/Library/LaunchAgents"] {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Some("系统启动项无法核对".into()),
+        };
+        for entry in entries
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "plist"))
+        {
+            let Ok(info) = plist::Value::from_file(entry.path()) else {
+                continue;
+            };
+            let Some(info) = info.as_dictionary() else {
+                continue;
+            };
+            let label = info
+                .get("Label")
+                .and_then(plist::Value::as_string)
+                .unwrap_or_default();
+            let program = info
+                .get("Program")
+                .and_then(plist::Value::as_string)
+                .or_else(|| {
+                    info.get("ProgramArguments")?
+                        .as_array()?
+                        .first()?
+                        .as_string()
+                })
+                .unwrap_or_default();
+            if ids.iter().any(|id| {
+                id == label
+                    || label
+                        .strip_prefix(id)
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+            }) || Path::new(program).starts_with(app)
+            {
+                return Some(format!("发现系统启动项 {label}，需要按原厂流程移除"));
+            }
+        }
+    }
+    None
 }
 
 fn read_bundle(path: &Path) -> Option<AppBundle> {
@@ -195,50 +396,40 @@ pub fn uninstall_preview(
     let path = path.canonicalize()?;
     let app = read_bundle(&path).context("无法确认应用身份")?;
     ensure!(!running(&path)?, "请先退出 {}", app.name);
-    let mut items = Vec::new();
-    let mut bundle = Item::info(app.name, format!("应用本体 · {}", path.display()));
-    bundle.candidate = Some(Candidate::capture(&path, Purpose::Application)?);
-    bundle.path = Some(path.clone());
-    items.push(bundle);
-    ensure!(
-        app.bundle
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)),
-        "应用标识无法用于核对关联文件"
-    );
-    if app.bundle.starts_with("com.apple.") {
-        return Ok(items);
-    }
+    ensure!(valid_identifier(&app.bundle), "应用标识受保护或无法核对");
     let home = store.home.canonicalize()?;
-    let preference = home
-        .join("Library/Preferences")
-        .join(format!("{}.plist", app.bundle));
-    if let Ok(metadata) = preference.symlink_metadata()
-        && metadata.is_file()
-        && !metadata.is_symlink()
-    {
-        let mut item = Item::info(
-            app.bundle.clone(),
-            format!("应用偏好 · {}", preference.display()),
-        );
-        item.path = Some(preference.clone());
-        match app_preferences_exclusive(&path, &app.bundle, &home, cancel) {
-            Ok(true) => {
-                item.candidate = Some(Candidate::app_preference(&preference, &path, app.bundle)?)
+    let selected = bundle_identifiers(&path, cancel)?;
+    let system_reason = system_components(&path, &selected);
+    let owners = ownership(&path, &home, cancel);
+    cancel.check()?;
+    let mut bundle = Item::info(app.name, format!("应用本体 · {}", path.display()));
+    if let Some(reason) = system_reason.as_ref() {
+        bundle.context.push_str(&format!(" · {reason}"));
+    } else {
+        bundle.candidate = Some(Candidate::capture(&path, Purpose::Application)?);
+    }
+    bundle.path = Some(path.clone());
+    let mut items = vec![bundle];
+    for (asset, (id, title)) in related_assets(&home, &selected, cancel)? {
+        let mut item = Item::info(title, format!("{id} · {}", asset.display()));
+        item.path = Some(asset.clone());
+        let blocked = match &owners {
+            _ if system_reason.is_some() => system_reason.as_deref(),
+            Ok(owners) if owners.shared.contains(&id) => Some("其他应用实例或组件共享此标识"),
+            Err(_) => Some("应用清单不完整，关联数据已保留"),
+            _ if !asset.canonicalize().is_ok_and(|target| target == asset) => {
+                Some("路径包含符号链接或无法访问")
             }
-            Ok(false) => item.context = "多个安装共享此偏好，已保留".into(),
-            Err(error) => {
-                cancel.check()?;
-                item.context = format!("应用归属无法确认，已保留 · {error:#}");
-            }
+            _ => None,
+        };
+        if let Some(reason) = blocked {
+            item.context.push_str(&format!(" · {reason}"));
+        } else {
+            item.candidate = Candidate::app_asset(&asset, &path, id).ok();
         }
         items.push(item);
     }
     Ok(items)
-}
-
-pub fn bundle_identifier(path: &Path) -> Option<String> {
-    read_bundle(path).map(|app| app.bundle)
 }
 
 pub fn running(path: &Path) -> Result<bool> {
@@ -251,7 +442,7 @@ pub fn running(path: &Path) -> Result<bool> {
     ensure!(count > 0, "无法核对正在运行的应用");
     let bundle = read_bundle(path).context("应用信息无法重新验证")?.bundle;
     ensure!(
-        bundle != "local.sean.MiniCare" && !bundle.starts_with("com.apple."),
+        valid_identifier(&bundle),
         "请通过系统访达管理当前正在运行的 Cherry blossom"
     );
     for process in system.processes().values() {

@@ -6,6 +6,7 @@ app = Path(sys.argv[1])
 version = sys.argv[2]
 build = sys.argv[3]
 signed = sys.argv[4] == "true"
+local_signed = len(sys.argv) > 5 and sys.argv[5] == "true"
 
 def write(relative, values):
     path = app / relative
@@ -30,6 +31,7 @@ def bundle(name, identifier, executable, package="APPL"):
 
 main = bundle("Cherry blossom", "local.sean.MiniCare", "CherryBlossom")
 main.update({
+    "CherryLocalBuild": local_signed,
     "CFBundleIconFile": "CherryBlossom.icns",
     "NSHighResolutionCapable": True,
     "NSPrincipalClass": "NSApplication",

@@ -52,15 +52,7 @@ fn serve() -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "fan service requires launchd root context"
     );
-    let team = option_env!("CHERRY_SIGN_TEAM")
-        .context("fan service requires a signed distribution build")?;
-    ensure!(
-        team.len() == 10
-            && team
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()),
-        "invalid Developer ID Team ID"
-    );
+    let requirement = client_requirement()?;
     ensure!(
         supported(),
         "manual fan control is not enabled for this hardware"
@@ -96,7 +88,7 @@ fn serve() -> Result<()> {
                 match listener.accept() {
                     Ok((mut peer, _)) => {
                         let result = (|| {
-                            authorize(&peer, team)?;
+                            authorize(&peer, &requirement)?;
                             peer.set_read_timeout(Some(Duration::from_millis(200)))?;
                             peer.set_write_timeout(Some(Duration::from_millis(200)))?;
                             let mut input = Vec::new();
@@ -167,6 +159,15 @@ impl Control {
 
     fn command(&mut self, command: FanCommand) -> Result<String> {
         match command {
+            FanCommand::Status => {
+                let control = if self.hardware.number(MODE) == Some(0.) {
+                    "auto"
+                } else {
+                    "manual"
+                };
+                let rpm = self.hardware.number(*b"F0Ac").context("风扇读数不可用")?;
+                Ok(format!("mode={control} rpm={rpm:.0}"))
+            }
             FanCommand::Set(request) => self.apply(request),
             FanCommand::Renew(request) => {
                 let now = Instant::now();
@@ -343,8 +344,12 @@ fn target(request: FanRequest, temperature: f64, minimum: f64, maximum: f64) -> 
         FanRequest::Fixed(value) if (minimum..=maximum).contains(&f64::from(value)) => {
             Ok(value.into())
         }
-        FanRequest::Curve => {
-            Ok(minimum + ((temperature - 50.) / 25.).clamp(0., 1.) * (maximum - minimum))
+        FanRequest::Curve { start, end }
+            if start >= 30 && end <= 80 && end.saturating_sub(start) >= 10 =>
+        {
+            Ok(minimum
+                + ((temperature - f64::from(start)) / f64::from(end - start)).clamp(0., 1.)
+                    * (maximum - minimum))
         }
         _ => anyhow::bail!("请求转速超出固件限制"),
     }
@@ -384,7 +389,33 @@ unsafe extern "C" {
     fn CFRelease(object: Ref);
 }
 
-fn authorize(peer: &UnixStream, team: &str) -> Result<()> {
+fn client_requirement() -> Result<String> {
+    let anchor = match (
+        option_env!("CHERRY_SIGN_TEAM"),
+        option_env!("CHERRY_LOCAL_CERTIFICATE"),
+    ) {
+        (Some(team), None)
+            if team.len() == 10
+                && team
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()) =>
+        {
+            format!("anchor apple generic and certificate leaf[subject.OU] = \"{team}\"")
+        }
+        (None, Some(fingerprint))
+            if fingerprint.len() == 40
+                && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            format!("certificate leaf = H\"{fingerprint}\"")
+        }
+        _ => anyhow::bail!("fan service requires a configured signing identity"),
+    };
+    Ok(format!(
+        "{anchor} and (identifier \"local.sean.MiniCare\" or identifier \"local.sean.MiniCare.monitor\")"
+    ))
+}
+
+fn authorize(peer: &UnixStream, requirement: &str) -> Result<()> {
     let uid = fs::metadata("/dev/console")?.uid();
     let mut token = [0_u32; 8];
     let mut length = size_of_val(&token) as libc::socklen_t;
@@ -402,9 +433,7 @@ fn authorize(peer: &UnixStream, team: &str) -> Result<()> {
         status == 0 && length as usize == size_of_val(&token) && uid >= 500 && token[1] == uid,
         "client is outside the active login session"
     );
-    let expression = NSString::from_str(&format!(
-        "anchor apple generic and certificate leaf[subject.OU] = \"{team}\" and (identifier \"local.sean.MiniCare\" or identifier \"local.sean.MiniCare.monitor\")"
-    ));
+    let expression = NSString::from_str(requirement);
     objc2::rc::autoreleasepool(|_| unsafe {
         let blob = NSData::with_bytes(std::slice::from_raw_parts(
             token.as_ptr().cast(),
@@ -451,9 +480,23 @@ mod tests {
         assert!(target(FanRequest::Fixed(4_201), 50., 1_000., 4_200.).is_err());
         assert!(target(FanRequest::Fixed(900), 50., 1_000., 4_200.).is_err());
         assert!(target(FanRequest::Fixed(2_000), 85., 1_000., 4_200.).is_err());
-        assert!(target(FanRequest::Curve, 85., 1_000., 4_200.).is_err());
+        assert!(
+            target(
+                FanRequest::Curve { start: 50, end: 75 },
+                85.,
+                1_000.,
+                4_200.
+            )
+            .is_err()
+        );
         assert_eq!(
-            target(FanRequest::Curve, 75., 1_000., 4_100.).unwrap(),
+            target(
+                FanRequest::Curve { start: 50, end: 75 },
+                75.,
+                1_000.,
+                4_100.
+            )
+            .unwrap(),
             4_100.
         );
     }

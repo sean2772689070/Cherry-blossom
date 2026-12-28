@@ -5,7 +5,8 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
+use cherry_blossom::finder_settings::{FileType, FinderSettings, OpenApp};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     ActiveTheme, Sizable as _, Theme, WindowExt as _,
@@ -61,6 +62,8 @@ enum Operation {
     Startup,
     StartupChange(PathBuf, bool),
     Development,
+    LegacyDevelopment,
+    MigrateLegacy(tools::legacy::Legacy),
     TerminalPaths,
     CheckUpdates,
     Update(Vec<String>),
@@ -69,13 +72,18 @@ enum Operation {
     CancelJobs,
     ArchiveInspect(PathBuf, Option<String>),
     Extract(PathBuf, archive::Destination, Option<String>),
-    Compress(Vec<PathBuf>, PathBuf, archive::Format),
+    Compress(Vec<PathBuf>, PathBuf, archive::Compression),
     Finder(PathBuf, &'static str),
     FinderTerminal(PathBuf),
     FinderVisibility(finder::Visibility),
     FinderOpenWith(PathBuf, Vec<PathBuf>),
+    FinderConfiguredApp(OpenApp, Vec<PathBuf>),
+    FinderConfiguredFile(PathBuf, FileType),
+    FinderDirectory(PathBuf),
+    FinderDelete(finder::PermanentDeletion),
     Login(bool),
     RegisterFan,
+    FanStatus,
     Fan(crate::platform::hardware::FanRequest),
 }
 
@@ -132,6 +140,8 @@ impl Operation {
             Self::Startup => results(tools::startup(store, cancel)?),
             Self::TerminalPaths => message(tools::repair_terminal(store, cancel)?),
             Self::Development => results(tools::environments(cancel)?),
+            Self::LegacyDevelopment => results(tools::legacy::inventory(store, cancel)?),
+            Self::MigrateLegacy(legacy) => message(legacy.execute(store, cancel)?),
             Self::CheckUpdates => results(tools::updates(cancel)?),
             Self::Update(languages) => {
                 message(crate::maintenance::jobs::enqueue(languages, store)?)
@@ -151,11 +161,11 @@ impl Operation {
                 }
                 message(text)
             }
-            Self::Compress(paths, output, format) => {
+            Self::Compress(paths, output, options) => {
                 ensure!(!store.preview, "预览模式下仅可查看归档");
                 message(format!(
                     "压缩完成 · {}",
-                    archive::compress(&paths, &output, format, cancel)?.display()
+                    archive::compress(&paths, &output, options, cancel)?.display()
                 ))
             }
             Self::Finder(path, kind) => {
@@ -174,6 +184,31 @@ impl Operation {
                 ensure!(!store.preview, "预览模式下不会启动所选应用");
                 message(finder::open_with(&application, &paths)?)
             }
+            Self::FinderConfiguredApp(app, paths) => {
+                ensure!(!store.preview, "预览模式下不会打开应用");
+                message(finder::launch_configured(&app, &paths)?)
+            }
+            Self::FinderConfiguredFile(folder, entry) => {
+                ensure!(!store.preview, "预览模式下不会创建项目");
+                let path = finder::create_custom(&folder, &entry)?;
+                if let Some(app) = entry.open_app_path {
+                    finder::open_with(&app, std::slice::from_ref(&path))
+                        .with_context(|| format!("文件已创建 · {}", path.display()))?;
+                } else {
+                    let _ = system::reveal(&path);
+                }
+                message(format!("已创建 · {}", path.display()))
+            }
+            Self::FinderDirectory(path) => {
+                ensure!(!store.preview && path.is_dir(), "目标目录不可用");
+                let status = std::process::Command::new("/usr/bin/open")
+                    .arg("--")
+                    .arg(&path)
+                    .status()?;
+                ensure!(status.success(), "无法打开访达目录");
+                message(path.display().to_string())
+            }
+            Self::FinderDelete(plan) => message(plan.apply(store, cancel)?),
             Self::Login(enable) => {
                 ensure!(!store.preview, "预览模式下不注册登录项");
                 message(agent::launch_item(enable)?)
@@ -182,6 +217,7 @@ impl Operation {
                 ensure!(!store.preview, "预览模式下不注册风扇服务");
                 message(platform::hardware::register()?)
             }
+            Self::FanStatus => message(platform::hardware::status()?),
             Self::Fan(request) => {
                 ensure!(!store.preview, "预览模式下不写入风扇控制");
                 message(platform::hardware::request(request, store)?)
@@ -224,6 +260,12 @@ pub struct Workspace {
     finder_selection: Vec<PathBuf>,
     preferences: Preferences,
     password: Entity<InputState>,
+    archive_level: Entity<InputState>,
+    archive_volume: Entity<InputState>,
+    archive_clean: bool,
+    archive_aes: bool,
+    fan_start: Entity<InputState>,
+    fan_end: Entity<InputState>,
     argument: Entity<InputState>,
     min_size: Entity<InputState>,
     days: Entity<InputState>,
@@ -244,6 +286,10 @@ impl Workspace {
                 .placeholder("归档密码（可选）")
                 .masked(true)
         });
+        let archive_level = cx.new(|cx| InputState::new(window, cx).placeholder("压缩级别 0–9"));
+        let archive_volume = cx.new(|cx| InputState::new(window, cx).placeholder("分卷 MiB"));
+        let fan_start = cx.new(|cx| InputState::new(window, cx).placeholder("提速温度 °C"));
+        let fan_end = cx.new(|cx| InputState::new(window, cx).placeholder("最高转速温度 °C"));
         let argument = cx.new(|cx| InputState::new(window, cx).placeholder("工具@版本或固定转速"));
         let min_size = cx.new(|cx| InputState::new(window, cx).placeholder("最小大小（MiB）"));
         let days = cx.new(|cx| InputState::new(window, cx).placeholder("至少多久未修改（天）"));
@@ -306,6 +352,12 @@ impl Workspace {
             pending_confirmation: false,
             custom,
             password,
+            archive_level,
+            archive_volume,
+            archive_clean: true,
+            archive_aes: true,
+            fan_start,
+            fan_end,
             argument,
             min_size,
             days,
@@ -314,8 +366,28 @@ impl Workspace {
         }
     }
 
-    pub fn migration_completed(&mut self, migration: Result<Migration>, cx: &mut Context<Self>) {
+    pub fn migration_completed(
+        &mut self,
+        migration: Result<Migration>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.preferences = self.store.preferences();
+        let saved = self.store.data.join("previous-v1/fan.json");
+        if let Ok(config) = crate::store::read_json::<serde_json::Value>(&saved) {
+            for (field, state) in [("start", &self.fan_start), ("end", &self.fan_end)] {
+                if let Some(value) = config[field]
+                    .as_f64()
+                    .filter(|value| (30. ..=80.).contains(value))
+                {
+                    state.update(cx, |state, cx| {
+                        if state.value().is_empty() {
+                            state.set_value(format!("{value:.0}"), window, cx);
+                        }
+                    });
+                }
+            }
+        }
         self.migration = match migration {
             Ok(result) if !result.saved.is_empty() || !result.issues.is_empty() => Some(format!(
                 "已备份 {} 个旧记录文件，{} 项需核对",
@@ -463,7 +535,118 @@ impl Workspace {
                     Err(error) => self.complain(error, cx),
                 }
             }
-            _ => (),
+            "delete-direct" => {
+                match finder::PermanentDeletion::preview(&self.finder_selection, &self.store) {
+                    Ok(plan) => self.confirm(
+                        Operation::FinderDelete(plan),
+                        "永久删除所选项目？",
+                        &format!(
+                            "所选文件不会进入废纸篓，无法通过 Cherry blossom 恢复。\n\n{}",
+                            finder_selection_summary(&self.finder_selection)
+                        ),
+                        window,
+                        cx,
+                    ),
+                    Err(error) => self.complain(error, cx),
+                }
+            }
+            _ => {
+                if let Some((kind, id)) = action.split_once(':') {
+                    match self.configured_finder_action(kind, id) {
+                        Ok((operation, title, detail)) => {
+                            self.confirm(operation, title, &detail, window, cx)
+                        }
+                        Err(error) => self.complain(error, cx),
+                    }
+                }
+            }
+        }
+    }
+
+    fn configured_finder_action(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<(Operation, &'static str, String)> {
+        let settings = finder::load(&self.store)?;
+        ensure!(settings.enabled, "访达工具已停用");
+        match kind {
+            "custom-file" => {
+                let entry = settings
+                    .file_types
+                    .into_iter()
+                    .find(|value| value.id == id)
+                    .context("找不到文件模板快捷项")?;
+                let folder = self
+                    .finder_selection
+                    .first()
+                    .cloned()
+                    .context("找不到访达目标目录")?;
+                let detail = format!("{} · {}", entry.name, folder.display());
+                Ok((
+                    Operation::FinderConfiguredFile(folder, entry),
+                    "在此目录新建文件？",
+                    detail,
+                ))
+            }
+            "custom-app" => {
+                let app = settings
+                    .applications
+                    .into_iter()
+                    .find(|value| value.id == id)
+                    .context("找不到应用快捷项")?;
+                let mut paths = self.finder_selection.clone();
+                if app
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name == "Terminal.app")
+                {
+                    paths = paths
+                        .iter()
+                        .map(|path| finder::terminal_folder(path))
+                        .collect::<Result<_>>()?;
+                    paths.sort_unstable();
+                    paths.dedup();
+                }
+                let detail = format!("{}\n{}", app.name, finder_selection_summary(&paths));
+                Ok((
+                    Operation::FinderConfiguredApp(app, paths),
+                    "用此应用打开访达项目？",
+                    detail,
+                ))
+            }
+            "custom-directory" => {
+                let entry = settings
+                    .directories
+                    .into_iter()
+                    .find(|value| value.id == id)
+                    .context("找不到目录快捷项")?;
+                let detail = entry.path.display().to_string();
+                Ok((
+                    Operation::FinderDirectory(entry.path),
+                    "打开此访达目录？",
+                    detail,
+                ))
+            }
+            _ => anyhow::bail!("未知的访达快捷项"),
+        }
+    }
+
+    fn change_finder_settings(
+        &mut self,
+        change: impl FnOnce(&mut FinderSettings),
+        cx: &mut Context<Self>,
+    ) {
+        match (|| {
+            let mut settings = finder::load(&self.store)?;
+            change(&mut settings);
+            finder::save(&self.store, &settings)
+        })() {
+            Ok(()) => {
+                self.reports.entry(Page::Finder).or_default().message = "访达设置已保存".into();
+                cx.notify();
+            }
+            Err(error) => self.complain(error, cx),
         }
     }
 
@@ -563,9 +746,55 @@ impl Workspace {
             .and_then(|path| path.parent())
             .map(PathBuf::from)
         {
-            let detail = format!("将 {} 项压缩到 {}", paths.len(), folder.display());
+            let level = self.archive_level.read(cx).value();
+            let level = if level.is_empty() {
+                Some(5)
+            } else {
+                level.parse::<u8>().ok().filter(|value| *value <= 9)
+            };
+            let Some(level) = level else {
+                self.complain("压缩级别须在 0 至 9 之间", cx);
+                return;
+            };
+            let volume = self.archive_volume.read(cx).value();
+            let volume_mib = if volume.is_empty() {
+                None
+            } else {
+                match volume.parse::<u32>() {
+                    Ok(size @ 1..=100_000) => Some(size),
+                    _ => {
+                        self.complain("分卷大小须在 1 至 100,000 MiB 之间", cx);
+                        return;
+                    }
+                }
+            };
+            let password = self.password(cx);
+            let encryption = match (&password, format, self.archive_aes) {
+                (None, _, _) => "无密码",
+                (_, archive::Format::SevenZip, _) | (_, _, true) => "AES-256",
+                _ => "ZipCrypto",
+            };
+            let detail = format!(
+                "将 {} 项压缩到 {}\n级别 {level} · {encryption}{}",
+                paths.len(),
+                folder.display(),
+                volume_mib
+                    .map(|size| format!(" · 每卷 {size} MiB"))
+                    .unwrap_or_default()
+            );
             self.confirm(
-                Operation::Compress(paths, folder, format),
+                Operation::Compress(
+                    paths,
+                    folder,
+                    archive::Compression {
+                        format,
+                        password,
+                        level,
+                        volume_mib,
+                        exclude_metadata: self.archive_clean,
+                        zip_aes: self.archive_aes,
+                    },
+                ),
                 &format!("创建 {} 归档？", format.extension()),
                 &detail,
                 window,
@@ -841,6 +1070,14 @@ impl Workspace {
                             this.launch(Operation::CheckUpdates, window, cx)
                         })),
                 )
+                .child(
+                    Button::new("legacy-environments")
+                        .label("扫描旧工具链")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.launch(Operation::LegacyDevelopment, window, cx)
+                        })),
+                )
                 .child(Input::new(&self.argument).w(rems(13.)))
                 .child(
                     Button::new("apply-update")
@@ -923,6 +1160,28 @@ impl Workspace {
                     this.child(pick("extract", "解压到…", Pick::ExtractionFolder))
                 })
                 .when(!self.store.preview, |this| {
+                    this.child(Input::new(&self.archive_level).w(rems(8.)))
+                        .child(Input::new(&self.archive_volume).w(rems(7.)))
+                        .child(
+                            Checkbox::new("strip-macos")
+                                .label("排除 macOS 元数据")
+                                .checked(self.archive_clean)
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.archive_clean = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("zip-aes")
+                                .label("ZIP 使用 AES")
+                                .checked(self.archive_aes)
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.archive_aes = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                })
+                .when(!self.store.preview, |this| {
                     this.children([
                         pick(
                             "compress-zip",
@@ -975,6 +1234,47 @@ impl Workspace {
                         theme,
                     ))
                 })
+                .child({
+                    let settings = finder::load(&self.store).unwrap_or_default();
+                    Checkbox::new("finder-enabled")
+                        .label("启用访达菜单")
+                        .checked(settings.enabled)
+                        .on_click(cx.listener(|this, on, _, cx| {
+                            this.change_finder_settings(|settings| settings.enabled = *on, cx)
+                        }))
+                })
+                .child({
+                    let settings = finder::load(&self.store).unwrap_or_default();
+                    Checkbox::new("finder-delete-enabled")
+                        .label("显示永久删除")
+                        .checked(settings.enabled_action("delete-direct"))
+                        .disabled(!settings.enabled)
+                        .on_click(cx.listener(|this, on, _, cx| {
+                            this.change_finder_settings(
+                                |settings| {
+                                    settings.actions.retain(|action| action != "delete-direct");
+                                    if *on {
+                                        settings.actions.push("delete-direct".into());
+                                    }
+                                },
+                                cx,
+                            )
+                        }))
+                })
+                .child(
+                    Button::new("finder-edit")
+                        .label("编辑快捷项配置…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let path = this.store.data.join("finder.json");
+                            if !path.exists() {
+                                this.change_finder_settings(|_| (), cx);
+                            }
+                            let _ = std::process::Command::new("/usr/bin/open")
+                                .args(["-t", "--"])
+                                .arg(path)
+                                .spawn();
+                        })),
+                )
                 .child(pick("finder-path", "选择创建位置", Pick::FinderFolder))
                 .children(
                     [
@@ -1037,20 +1337,30 @@ impl Workspace {
                             }
                         })),
                 )
-                .child(
-                    Button::new("fan-curve")
-                        .label("启用温控曲线")
-                        .disabled(busy || self.store.preview)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                .child(Button::new("fan-status").label("查看控制状态")
+                    .disabled(busy || self.store.preview)
+                    .on_click(cx.listener(|this, _, window, cx| this.launch(Operation::FanStatus, window, cx))))
+                .child(Input::new(&self.fan_start).w(rems(8.)))
+                .child(Input::new(&self.fan_end).w(rems(10.)))
+                .child(Button::new("fan-curve").label("启用温控曲线").disabled(busy || self.store.preview)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let start = this.fan_start.read(cx).value();
+                        let end = this.fan_end.read(cx).value();
+                        let start = if start.is_empty() { Some(50) } else { start.parse::<u8>().ok() };
+                        let end = if end.is_empty() { Some(75) } else { end.parse::<u8>().ok() };
+                        if let (Some(start @ 30..=70), Some(end @ 40..=80)) = (start, end)
+                            && end.saturating_sub(start) >= 10
+                        {
                             this.confirm(
-                                Operation::Fan(platform::hardware::FanRequest::Curve),
+                                Operation::Fan(platform::hardware::FanRequest::Curve { start, end }),
                                 "启用温控曲线？",
-                                "从 50 °C 开始提速，75 °C 到达 4200 RPM。",
-                                window,
-                                cx,
-                            )
-                        })),
-                ),
+                                &format!("{start} °C 开始提速，{end} °C 到达固件上限，最高 4200 RPM。"),
+                                window, cx,
+                            );
+                        } else {
+                            this.complain("温度须在 30 至 80 °C，两个阈值至少相差 10 °C", cx);
+                        }
+                    }))),
             _ => bar,
         };
         controls
@@ -1184,6 +1494,24 @@ impl Workspace {
                         .child(Label::new(item.title.clone()).truncate())
                         .child(note(item.context.clone(), theme).truncate()),
                 )
+                .when_some(item.legacy.clone(), |row, legacy| {
+                    let detail = item.context.clone();
+                    row.child(
+                        Button::new(("legacy", index))
+                            .small()
+                            .label("迁移旧入口…")
+                            .disabled(busy || self.store.preview)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm(
+                                    Operation::MigrateLegacy(legacy.clone()),
+                                    "迁移旧开发环境？",
+                                    &detail,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
                 .when_some(item.bytes, |row, bytes| {
                     row.child(note(metrics::capacity(bytes), theme))
                 })

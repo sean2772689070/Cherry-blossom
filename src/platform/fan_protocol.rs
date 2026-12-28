@@ -2,11 +2,12 @@
 pub enum FanRequest {
     Automatic,
     Fixed(u16),
-    Curve,
+    Curve { start: u8, end: u8 },
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub enum FanCommand {
+    Status,
     Set(FanRequest),
     Renew(FanRequest),
 }

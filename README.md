@@ -2,11 +2,11 @@
 
 Apple Silicon 上的系统监控和本地维护工具。桌面界面使用 GPUI Kit，系统菜单栏、Finder Sync、登录项、文件回收和硬件采样通过 Rust 接入 macOS。部署目标为 macOS 14。
 
-## 当前验收范围
+## 本机交付
 
-这是独立工作树中的本地验收构建。GPUI 主窗口、快速面板和菜单栏交互已在 macOS 27.3 实测。macOS 14 是构建目标，实际运行一般验证需要对应系统。
+本机打包使用现有的本地签名证书。已验证 macOS 27.3 上的系统概览、快速面板、菜单栏和归档往返。安装脚本保留旧应用和数据的回退副本。macOS 14 目前仅验证了构建目标。
 
-首发前还需补齐旧工具链迁移与依赖复核、应用卸载的完整关联项归属、访达可配置快捷项和永久删除，以及归档创建的加密与压缩参数。另需在签名环境实测 Finder 扩展、登录项、风扇服务和覆盖升级。当前 ZIP 使用 ad-hoc 签名。
+本次增加访达配置迁移和永久删除保护、应用卸载关联项、旧工具链迁移、加密及分卷归档。Finder 自定义快捷项可在访达工具页打开配置文件。涉及真实工具链移除、卸载和风扇写入的操作仅在用户确认后执行。
 
 ## 构建与运行
 
@@ -36,6 +36,8 @@ zsh scripts/package.zsh
 - Finder Sync 和鼠标滚动需在 macOS 中分别授权。手动风扇控制需要签名服务和支持的硬件。默认由系统自动控制。
 
 ## 签名
+
+使用本机证书时，将 `CHERRY_SIGN_IDENTITY` 和 `CHERRY_LOCAL_CERTIFICATE` 都设为本地代码签名身份的指纹。本机包的登录启动使用当前账户的 LaunchAgent，权限助手的通信继续检查当前登录账户和客户端签名。旧风扇助手迁移需要系统管理员授权。
 
 默认使用 ad-hoc 签名，适用于本地验收。设置 `CHERRY_SIGN_IDENTITY` 与 `CHERRY_SIGN_TEAM` 可以使发布脚本包含以同一开发团队签名的风扇控制服务。风扇写入还受设备型号、转速上限、温度和控制租约约束。设置 `CHERRY_NOTARY_PROFILE` 后，打包脚本也会提交 Developer ID 签名的应用、附加已签发的公证票据，再重新生成 ZIP。公证凭据使用签名 Mac 钥匙串中的 notarytool 配置。 [Apple 公证说明](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
 

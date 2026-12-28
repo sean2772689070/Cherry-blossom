@@ -101,6 +101,7 @@ pub struct Mouse {
     pub smooth_horizontal: bool,
     pub smooth_vertical: bool,
     pub speed: f64,
+    #[serde(alias = "excludedBundleIDs")]
     pub excluded_bundle_ids: Vec<String>,
 }
 
@@ -169,12 +170,25 @@ impl Store {
         write_json(&self.data.join("preferences.json"), preferences)
     }
 
+    fn import_finder_settings(&self) -> Result<()> {
+        let destination = self.data.join("finder.json");
+        let source = self.data.join("previous-v1/Tools/finder.json");
+        if !destination.exists()
+            && source.is_file()
+            && let Ok(settings) = cherry_blossom::finder_settings::FinderSettings::read(&source)
+        {
+            write_json(&destination, &settings)?;
+        }
+        Ok(())
+    }
+
     pub fn migrate(&self) -> Result<Migration> {
         if self.preview {
             return Ok(Migration::default());
         }
         let report_path = self.data.join("migration-v1.json");
         if report_path.exists() {
+            self.import_finder_settings()?;
             return read_json(&report_path);
         }
         let lock = fs::OpenOptions::new()
@@ -191,6 +205,7 @@ impl Store {
             "无法锁定迁移"
         );
         if report_path.exists() {
+            self.import_finder_settings()?;
             return read_json(&report_path);
         }
 
@@ -215,6 +230,9 @@ impl Store {
             "RemovalHistory",
             "Development",
             "DeveloperEnvironments",
+            "DevelopmentJobs",
+            "DevelopmentMigration",
+            "development-updates.json",
             "TargetedCleanup",
         ] {
             preserve(
@@ -261,6 +279,15 @@ impl Store {
                 settings.mouse.speed = settings.mouse.speed.clamp(0.1, 5.0);
             }
             self.save_preferences(&settings)?;
+        }
+        let finder_path = self.data.join("finder.json");
+        if !finder_path.exists() && backup.join("Tools/finder.json").is_file() {
+            match cherry_blossom::finder_settings::FinderSettings::read(
+                &backup.join("Tools/finder.json"),
+            ) {
+                Ok(settings) => write_json(&finder_path, &settings)?,
+                Err(error) => report.issues.push(format!("Tools/finder.json · {error:#}")),
+            }
         }
         write_json(&report_path, &report)?;
         Ok(report)

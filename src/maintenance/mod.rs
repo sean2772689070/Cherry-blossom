@@ -40,6 +40,7 @@ pub struct Item {
     pub path: Option<PathBuf>,
     pub candidate: Option<history::Candidate>,
     pub restore: Option<history::Receipt>,
+    pub legacy: Option<tools::legacy::Legacy>,
 }
 
 impl Item {
@@ -51,6 +52,7 @@ impl Item {
             path: None,
             candidate: None,
             restore: None,
+            legacy: None,
         }
     }
 }

@@ -70,7 +70,7 @@ pub fn enqueue(tools: Vec<String>, store: &Store) -> Result<String> {
 
 pub fn list(store: &Store) -> Result<Vec<Item>> {
     let queue = load(store)?;
-    Ok(queue
+    let mut items = queue
         .jobs
         .into_iter()
         .rev()
@@ -88,7 +88,51 @@ pub fn list(store: &Store) -> Result<Vec<Item>> {
             }
             Item::info(job.tool, context)
         })
-        .collect())
+        .collect::<Vec<_>>();
+    let previous = store.data.join("previous-v1/DevelopmentJobs/queue.json");
+    if previous.is_file() {
+        #[derive(Deserialize)]
+        struct OldJob {
+            status: String,
+            request: OldRequest,
+            message: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldRequest {
+            kind: String,
+            tool: Option<String>,
+            manager: Option<String>,
+            legacy_id: Option<String>,
+            version: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct OldQueue {
+            jobs: Vec<OldJob>,
+        }
+        match read_json::<OldQueue>(&previous) {
+            Ok(old) => items.extend(old.jobs.into_iter().rev().take(100).map(|job| {
+                let request = job.request;
+                let title = request
+                    .tool
+                    .or(request.manager)
+                    .or(request.legacy_id)
+                    .unwrap_or(request.kind);
+                let title = request
+                    .version
+                    .map_or(title.clone(), |version| format!("{title}@{version}"));
+                let state = match job.status.as_str() {
+                    "succeeded" => "完成",
+                    "failed" => "失败",
+                    "cancelled" => "已取消",
+                    _ => "已中断",
+                };
+                Item::info(title, format!("旧版记录 · {state} · {}", job.message))
+            })),
+            Err(error) => items.push(Item::info("旧版任务记录已备份", format!("{error:#}"))),
+        }
+    }
+    Ok(items)
 }
 
 pub fn retry(store: &Store) -> Result<String> {

@@ -109,12 +109,21 @@ pub fn renew(store: &crate::store::Store) {
     }
 }
 
+pub fn status() -> anyhow::Result<String> {
+    send(FanCommand::Status)
+}
+
 fn send(command: FanCommand) -> anyhow::Result<String> {
     use anyhow::Context as _;
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
     use std::time::Duration;
     let mut connection = UnixStream::connect(SOCKET).context("请在签名的应用中批准风扇控制服务")?;
+    let (mut uid, mut gid) = (0, 0);
+    anyhow::ensure!(
+        unsafe { libc::getpeereid(connection.as_raw_fd(), &mut uid, &mut gid) } == 0 && uid == 0,
+        "风扇连接未由系统服务提供"
+    );
     connection.set_write_timeout(Some(Duration::from_secs(2)))?;
     connection.set_read_timeout(Some(Duration::from_secs(2)))?;
     let message = serde_json::to_vec(&command)?;
@@ -151,6 +160,13 @@ pub fn register() -> anyhow::Result<String> {
         let service: Retained<AnyObject> = objc2::msg_send![
             objc2::class!(SMAppService), daemonServiceWithPlistName: &*name
         ];
+        let status: isize = objc2::msg_send![&*service, status];
+        if status == 1 {
+            return Ok("风扇服务已启用".into());
+        }
+        if status == 2 {
+            return Ok("风扇服务等待在系统设置中批准".into());
+        }
         let mut error: Option<Retained<NSError>> = None;
         let result: bool = objc2::msg_send![&*service, registerAndReturnError: &mut error];
         anyhow::ensure!(

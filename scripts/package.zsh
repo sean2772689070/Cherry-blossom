@@ -8,11 +8,22 @@ build_number="${CHERRY_BUILD_NUMBER:-1}"
 identity="${CHERRY_SIGN_IDENTITY:--}"
 team="${CHERRY_SIGN_TEAM:-}"
 notary_profile="${CHERRY_NOTARY_PROFILE:-}"
+local_certificate="${CHERRY_LOCAL_CERTIFICATE:-}"
 signed=false
+local_signed=false
 extra_flags=()
 signature_options=(--timestamp=none)
 
-if [[ "$identity" != "-" ]]; then
+if [[ -n "$local_certificate" ]]; then
+  [[ "$identity" == "$local_certificate" && "$local_certificate" =~ '^[A-Fa-f0-9]{40}$' && -z "$team" && -z "$notary_profile" ]] || {
+    print -u2 'For local builds set CHERRY_SIGN_IDENTITY and CHERRY_LOCAL_CERTIFICATE to the same identity fingerprint'
+    exit 1
+  }
+  export CHERRY_LOCAL_CERTIFICATE="$local_certificate"
+  local_signed=true
+  signed=true
+  extra_flags+=(--features fan-helper)
+elif [[ "$identity" != "-" ]]; then
   [[ "$team" =~ '^[A-Z0-9]{10}$' ]] || {
     print -u2 'CHERRY_SIGN_TEAM must contain the 10-character signing team ID'
     exit 1
@@ -43,7 +54,7 @@ install -m 755 target/release/cherry-blossom "$app/Contents/MacOS/CherryBlossom"
 install -m 755 target/release/cherry-blossom "$agent/Contents/MacOS/CherryMonitor"
 install -m 755 target/release/cherry-blossom "$panel/Contents/MacOS/CherryPanel"
 install -m 755 target/release/cherry-finder "$finder/Contents/MacOS/CherryFinder"
-python3 scripts/package.py "$app" "$version" "$build_number" "$signed"
+python3 scripts/package.py "$app" "$version" "$build_number" "$signed" "$local_signed"
 
 if [[ "$signed" == true ]]; then
   install -m 755 target/release/cherry-fan "$app/Contents/Library/CherryFan"
@@ -72,7 +83,11 @@ iconutil -c icns "$icon" -o "$app/Contents/Resources/CherryBlossom.icns"
 cat > "$stage/finder.entitlements" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>
+<plist version="1.0"><dict>
+<key>com.apple.security.app-sandbox</key><true/>
+<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+<array><string>/Library/Application Support/Cherry blossom/finder.json</string></array>
+</dict></plist>
 PLIST
 codesign --force --sign "$identity" --options runtime "${signature_options[@]}" "$app/Contents/Library/7zz"
 codesign --force --sign "$identity" --options runtime "${signature_options[@]}" --entitlements "$stage/finder.entitlements" "$finder"
@@ -80,7 +95,7 @@ codesign --force --sign "$identity" --options runtime "${signature_options[@]}" 
 codesign --force --sign "$identity" --options runtime "${signature_options[@]}" "$panel"
 codesign --force --sign "$identity" --options runtime "${signature_options[@]}" "$app"
 codesign --verify --deep --strict "$app"
-if [[ "$signed" == true ]]; then
+if [[ -n "$team" ]]; then
   actual_team="$(codesign -dv "$app" 2>&1 | awk -F= '$1 == "TeamIdentifier" {print $2}')"
   [[ "$actual_team" == "$team" ]] || {
     print -u2 'Code signature team does not match CHERRY_SIGN_TEAM'

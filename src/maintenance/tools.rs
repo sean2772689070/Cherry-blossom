@@ -1,3 +1,5 @@
+pub mod legacy;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -414,6 +416,8 @@ fn output(tool: &Path, arguments: &[&str], cancel: &Cancellation) -> Result<Stri
     let result = (|| {
         let mut child = Command::new(tool)
             .args(arguments)
+            .env("HOMEBREW_NO_AUTOREMOVE", "1")
+            .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(file.try_clone()?))
             .stderr(Stdio::from(file))

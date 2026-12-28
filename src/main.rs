@@ -47,6 +47,35 @@ fn run() -> Result<()> {
         return Ok(());
     }
     match flags.first().map(String::as_str) {
+        Some("--migrate-data") => {
+            let migration = store.migrate()?;
+            println!(
+                "Migration saved {} entries, {} need review",
+                migration.saved.len(),
+                migration.issues.len()
+            );
+            for issue in migration.issues {
+                eprintln!("{issue}");
+            }
+            return Ok(());
+        }
+        Some("--register-login" | "--unregister-login") => {
+            anyhow::ensure!(!preview, "预览模式下不注册登录项");
+            println!(
+                "{}",
+                platform::agent::launch_item(flags[0] == "--register-login")?
+            );
+            return Ok(());
+        }
+        Some("--fan-status") => {
+            println!("{}", platform::hardware::status()?);
+            return Ok(());
+        }
+        Some("--register-fan") => {
+            anyhow::ensure!(!preview, "预览模式下不注册风扇服务");
+            println!("{}", platform::hardware::register()?);
+            return Ok(());
+        }
         Some("--development-worker") => return maintenance::jobs::worker(&store),
         Some("--development-check") => {
             maintenance::jobs::daily_check(&store);

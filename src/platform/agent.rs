@@ -302,6 +302,9 @@ pub fn launch_from_app() -> Result<()> {
 }
 
 pub fn launch_item(enable: bool) -> Result<String> {
+    if local_bundle()?.is_some() {
+        return local_login_item(enable);
+    }
     #[link(name = "ServiceManagement", kind = "framework")]
     unsafe extern "C" {}
     let identifier = NSString::from_str("local.sean.MiniCare.monitor");
@@ -333,6 +336,113 @@ pub fn launch_item(enable: bool) -> Result<String> {
             "已停用登录时运行".into()
         })
     }
+}
+
+const LOCAL_AGENT: &str = "local.sean.MiniCare.monitor.local";
+
+fn local_bundle() -> Result<Option<std::path::PathBuf>> {
+    let binary = std::env::current_exe()?;
+    let app = binary
+        .ancestors()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .last();
+    let Some(app) = app else { return Ok(None) };
+    let info = plist::Value::from_file(app.join("Contents/Info.plist"))?;
+    let local = info
+        .as_dictionary()
+        .and_then(|data| data.get("CherryLocalBuild"))
+        .and_then(plist::Value::as_boolean);
+    Ok((local == Some(true)).then(|| app.to_owned()))
+}
+
+fn local_login_item(enable: bool) -> Result<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let app = local_bundle()?.context("找不到本机应用")?;
+    let home = std::env::home_dir()
+        .context("找不到用户目录")?
+        .canonicalize()?;
+    let folder = home.join("Library/LaunchAgents");
+    let path = folder.join(format!("{LOCAL_AGENT}.plist"));
+    let uid = unsafe { libc::getuid() };
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{LOCAL_AGENT}");
+    let executable =
+        app.join("Contents/Library/LoginItems/CherryMonitor.app/Contents/MacOS/CherryMonitor");
+    let path_arg = path.to_str().context("登录项路径无效")?;
+    let command = |args: &[&str]| Command::new("/bin/launchctl").args(args).output();
+    let already = command(&["print", &service])?.status.success();
+    if enable && already {
+        return Ok("已启用本机登录时运行".into());
+    }
+
+    if let Ok(info) = path.symlink_metadata() {
+        ensure!(
+            info.is_file() && info.uid() == uid && folder.canonicalize()? == folder,
+            "同名登录项不属于本机应用"
+        );
+        let value = plist::Value::from_file(&path)?;
+        let item = value.as_dictionary().context("同名登录项格式不符")?;
+        ensure!(
+            item.get("Label").and_then(plist::Value::as_string) == Some(LOCAL_AGENT)
+                && item
+                    .get("ProgramArguments")
+                    .and_then(plist::Value::as_array)
+                    .and_then(|args| args.first())
+                    .and_then(plist::Value::as_string)
+                    .map(std::path::Path::new)
+                    == Some(&executable),
+            "同名登录项不属于当前应用"
+        );
+    }
+    if !enable {
+        if already {
+            let result = command(&["bootout", &service])?;
+            ensure!(
+                result.status.success(),
+                "无法停用登录项 · {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        return Ok("已停用本机登录时运行".into());
+    }
+    ensure!(executable.is_file(), "找不到本机登录组件");
+    fs::create_dir_all(&folder)?;
+    ensure!(
+        folder.canonicalize()? == folder && folder.metadata()?.uid() == uid,
+        "登录项目录不属于当前用户或包含链接"
+    );
+    if !path.exists() {
+        let temporary = folder.join(format!(".cherry-login-{}", uuid::Uuid::new_v4()));
+        let data = plist::Value::Dictionary(plist::Dictionary::from_iter([
+            ("Label", plist::Value::String(LOCAL_AGENT.into())),
+            (
+                "ProgramArguments",
+                plist::Value::Array(vec![plist::Value::String(
+                    executable.to_str().context("应用路径无效")?.into(),
+                )]),
+            ),
+            ("RunAtLoad", plist::Value::Boolean(true)),
+        ]));
+        let mut staged = crate::store::exclusive_file(&temporary)?;
+        let result = (|| -> Result<()> {
+            data.to_writer_xml(&mut staged)?;
+            staged.sync_all()?;
+            fs::hard_link(&temporary, &path)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(temporary);
+        result?;
+    }
+    let result = command(&["bootstrap", &domain, path_arg])?;
+    ensure!(
+        result.status.success(),
+        "本机登录项无法启动 · {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok("已启用本机登录时运行".into())
 }
 
 fn status_line(preferences: &Preferences, snapshot: &Snapshot, updates: usize) -> String {

@@ -31,7 +31,7 @@ pub enum Purpose {
     Cache,
     Application,
     Privacy,
-    AppPreference,
+    AppAsset,
     ChatCache,
 }
 
@@ -87,7 +87,8 @@ impl Candidate {
         let mode = identity.mode & libc::S_IFMT as u32;
         ensure!(
             mode == libc::S_IFREG as u32
-                || (purpose == Purpose::Application && mode == libc::S_IFDIR as u32),
+                || (matches!(purpose, Purpose::Application | Purpose::AppAsset)
+                    && mode == libc::S_IFDIR as u32),
             "无法安全移动此类型"
         );
         Ok(Self {
@@ -98,8 +99,8 @@ impl Candidate {
         })
     }
 
-    pub fn app_preference(path: &Path, application: &Path, bundle: String) -> Result<Self> {
-        let mut candidate = Self::capture(path, Purpose::AppPreference)?;
+    pub fn app_asset(path: &Path, application: &Path, bundle: String) -> Result<Self> {
+        let mut candidate = Self::capture(path, Purpose::AppAsset)?;
         candidate.owner = Some((application.to_owned(), bundle));
         Ok(candidate)
     }
@@ -129,21 +130,16 @@ impl Candidate {
                     && !path.starts_with(home.join("Library"))
                     && !path.starts_with(home.join(".Trash"))
             }
-            Purpose::AppPreference => {
+            Purpose::AppAsset => {
                 let (application, bundle) = self.owner.as_ref().context("缺少关联应用身份")?;
-                let key = format!("{bundle}.plist");
-                let known = super::apps::bundle_identifier(application).as_deref() == Some(bundle);
-                known
-                    && !super::apps::running(application)?
-                    && path == home.join("Library/Preferences").join(key)
-                    && super::apps::app_preferences_exclusive(application, bundle, &home, cancel)?
+                super::apps::validate_asset(&path, application, bundle, &home, cancel)?
             }
             Purpose::Application => {
                 path.extension().is_some_and(|extension| extension == "app")
                     && (path.starts_with("/Applications")
                         || path.starts_with(home.join("Applications"))
                         || path.starts_with("/Volumes"))
-                    && !crate::maintenance::apps::running(&path)?
+                    && super::apps::may_remove_application(&path, cancel)?
             }
         };
         ensure!(

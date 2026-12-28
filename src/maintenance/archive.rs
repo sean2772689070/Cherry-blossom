@@ -1,3 +1,5 @@
+mod codec;
+
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::{self, File},
@@ -148,6 +150,12 @@ fn relative_path(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn inspect(path: &Path, password: Option<&str>, cancel: &Cancellation) -> Result<Vec<Item>> {
+    if codec::needs_codec(path) {
+        return Ok(codec::list(&codec::binary()?, path, password, cancel)?
+            .into_iter()
+            .map(|entry| archive_item(&entry.path, entry.directory, entry.bytes))
+            .collect());
+    }
     let reader = Reader::open(path, password)?;
     let mut result = Vec::new();
     let mut total = 0_u64;
@@ -161,14 +169,18 @@ pub fn inspect(path: &Path, password: Option<&str>, cancel: &Cancellation) -> Re
             result.len() < MAX_FILES && total <= MAX_EXPANDED,
             "归档超出安全处理上限"
         );
-        let mut item = Item::info(
-            path.display().to_string(),
-            if directory { "目录" } else { "文件" },
-        );
-        item.bytes = Some(bytes);
-        result.push(item);
+        result.push(archive_item(&path, directory, bytes));
     }
     Ok(result)
+}
+
+fn archive_item(path: &Path, directory: bool, bytes: u64) -> Item {
+    let mut item = Item::info(
+        path.display().to_string(),
+        if directory { "目录" } else { "文件" },
+    );
+    item.bytes = Some(bytes);
+    item
 }
 
 pub struct Destination {
@@ -179,8 +191,14 @@ pub struct Destination {
 impl Destination {
     pub fn preview(archive: &Path, output: &Path) -> Result<Self> {
         let root = output.canonicalize()?;
-        let name = archive.file_stem().context("归档缺少文件名")?;
-        let path = root.join(name);
+        let name = if archive.extension().is_some_and(|suffix| suffix == "001") {
+            archive
+                .file_stem()
+                .and_then(|stem| Path::new(stem).file_stem())
+        } else {
+            archive.file_stem()
+        };
+        let path = root.join(name.context("归档缺少文件名")?);
         let existing = match path.symlink_metadata() {
             Ok(metadata) => {
                 ensure!(
@@ -224,27 +242,43 @@ pub fn extract(
     let stage = root.join(format!(".cherry-extract-{}", Uuid::new_v4()));
     create_private_dir(&stage)?;
     let result = (|| {
-        let reader = Reader::open(path, password)?;
-        let mut remaining = MAX_EXPANDED;
-        let mut count = 0;
-        while let Some((path, directory, size)) = reader.next()? {
-            cancel.check()?;
-            if path.as_os_str().is_empty() && directory {
-                continue;
+        if codec::needs_codec(path) {
+            let codec = codec::binary()?;
+            for entry in codec::list(&codec, path, password, cancel)? {
+                cancel.check()?;
+                let output = stage.join(&entry.path);
+                if entry.directory {
+                    create_private_dir(&output)?;
+                } else {
+                    create_private_dir(output.parent().context("归档条目缺少父目录")?)?;
+                    let file = exclusive_file(&output)?;
+                    codec::extract_file(&codec, path, &entry, &file, password, cancel)?;
+                    file.sync_all()?;
+                }
             }
-            count += 1;
-            ensure!(
-                count <= MAX_FILES && size <= remaining,
-                "归档超出安全处理上限"
-            );
-            let entry = stage.join(path);
-            if directory {
-                create_private_dir(&entry)?;
-            } else {
-                create_private_dir(entry.parent().context("归档条目缺少父目录")?)?;
-                let mut file = exclusive_file(&entry)?;
-                reader.copy(&mut file, &mut remaining, cancel)?;
-                file.sync_all()?;
+        } else {
+            let reader = Reader::open(path, password)?;
+            let mut remaining = MAX_EXPANDED;
+            let mut count = 0;
+            while let Some((path, directory, size)) = reader.next()? {
+                cancel.check()?;
+                if path.as_os_str().is_empty() && directory {
+                    continue;
+                }
+                count += 1;
+                ensure!(
+                    count <= MAX_FILES && size <= remaining,
+                    "归档超出安全处理上限"
+                );
+                let entry = stage.join(path);
+                if directory {
+                    create_private_dir(&entry)?;
+                } else {
+                    create_private_dir(entry.parent().context("归档条目缺少父目录")?)?;
+                    let mut file = exclusive_file(&entry)?;
+                    reader.copy(&mut file, &mut remaining, cancel)?;
+                    file.sync_all()?;
+                }
             }
         }
         cancel.check()?;
@@ -300,13 +334,29 @@ impl Format {
     }
 }
 
+pub struct Compression {
+    pub format: Format,
+    pub password: Option<String>,
+    pub level: u8,
+    pub volume_mib: Option<u32>,
+    pub exclude_metadata: bool,
+    pub zip_aes: bool,
+}
+
 pub fn compress(
     paths: &[PathBuf],
     output: &Path,
-    format: Format,
+    options: Compression,
     cancel: &Cancellation,
 ) -> Result<PathBuf> {
     use std::process::Command;
+    ensure!(options.level <= 9, "压缩级别须在 0 至 9 之间");
+    ensure!(
+        options
+            .volume_mib
+            .is_none_or(|size| (1..=100_000).contains(&size)),
+        "分卷大小须在 1 至 100,000 MiB 之间"
+    );
     let selected = paths.first().context("未选择归档内容")?;
     let folder = selected.parent().context("选择位置无效")?.canonicalize()?;
     let output = output.canonicalize()?;
@@ -336,78 +386,172 @@ pub fn compress(
     create_private_dir(&stage)?;
     let result = (|| {
         let name = paths[0].file_name().context("缺少名称")?;
-        let extension = format.extension();
+        let extension = options.format.extension();
         let mut name = name.to_os_string();
         name.push(format!(".{extension}"));
         let target = output.join(&name);
         ensure!(!target.exists(), "目标已存在 · {}", target.display());
-        let staged = stage.join(name);
-        let executable = std::env::current_exe()?;
-        let bundled = executable
-            .parent()
-            .and_then(Path::parent)
-            .context("无法找到应用包")?
-            .join("Library/7zz");
-        let codec = if bundled.is_file() {
-            bundled
-        } else {
-            super::tools::find_tool("7zz")?
-        };
+        let staged = stage.join(&name);
+        let codec = codec::binary()?;
+        let password = options.password.as_deref();
         let mut command = Command::new(&codec);
         command
             .current_dir(&folder)
-            .args(["a", "-snl", "-mmt=2", "-spd"])
+            .args(["a", "-sse", "-snl", "-mmt=2"])
             .arg(format!("-t{extension}"))
-            .arg("--")
-            .arg(&staged)
-            .args(paths.iter().filter_map(|path| path.file_name()));
-        run_codec(&mut command, cancel)?;
-        run_codec(
+            .arg(format!("-mx={}", options.level));
+        if matches!(options.format, Format::SevenZip) && options.level != 0 {
+            command.arg("-md=32m");
+        }
+        if options.exclude_metadata {
+            command.args(["-xr!.DS_Store", "-xr!__MACOSX", "-xr!._*"]);
+        }
+        if let Some(volume) = options.volume_mib {
+            command.arg(format!("-v{volume}m"));
+        }
+        if password.is_some() {
+            command.arg("-p");
+            if matches!(options.format, Format::SevenZip) {
+                command.arg("-mhe=on");
+            } else {
+                command.arg(if options.zip_aes {
+                    "-mem=AES256"
+                } else {
+                    "-mem=ZipCrypto"
+                });
+            }
+        }
+        command.arg("-spd").arg("--").arg(&staged).args(
+            paths
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| Path::new(".").join(name)),
+        );
+        codec::run(&mut command, password, None, MAX_EXPANDED, cancel)?;
+        let first = if options.volume_mib.is_some() {
+            let mut first = staged.as_os_str().to_owned();
+            first.push(".001");
+            PathBuf::from(first)
+        } else {
+            staged
+        };
+        codec::run(
             Command::new(&codec)
-                .args(["t", "-mmt=2", "--"])
-                .arg(&staged),
+                .args(["t", "-mmt=2", "-bso0", "-bsp0", "--"])
+                .arg(&first),
+            password,
+            None,
+            MAX_EXPANDED,
             cancel,
         )?;
-        inspect(&staged, None, cancel)?;
-        rename_exclusive(&staged, &target)?;
-        Ok(target)
+        inspect(&first, password, cancel)?;
+        commit_volumes(&stage, &output, &first, cancel)
     })();
     let _ = fs::remove_dir_all(&stage);
     result
 }
 
-fn run_codec(command: &mut std::process::Command, cancel: &Cancellation) -> Result<()> {
-    use std::{
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "7-Zip 压缩失败 · {status}");
-            break;
-        }
-        if cancel.check().is_err() || start.elapsed() > Duration::from_secs(3600) {
-            let _ = child.kill();
-            let _ = child.wait();
+fn commit_volumes(
+    stage: &Path,
+    output: &Path,
+    first: &Path,
+    cancel: &Cancellation,
+) -> Result<PathBuf> {
+    let mut pieces = fs::read_dir(stage)?.collect::<std::io::Result<Vec<_>>>()?;
+    pieces.sort_unstable_by_key(|file| file.file_name());
+    ensure!(!pieces.is_empty(), "压缩未生成输出");
+    let mut moved = Vec::new();
+    let result = (|| {
+        for file in pieces {
             cancel.check()?;
-            bail!("压缩超时");
+            ensure!(file.file_type()?.is_file(), "压缩输出含未知文件类型");
+            let identity = Identity::new(&file.path())?;
+            let destination = output.join(file.file_name());
+            fs::hard_link(file.path(), &destination)
+                .with_context(|| format!("未覆盖同名归档 · {}", destination.display()))?;
+            moved.push((destination, identity));
         }
-        thread::sleep(Duration::from_millis(100));
+        Ok(output.join(first.file_name().context("归档缺少文件名")?))
+    })();
+    if result.is_err() {
+        for (piece, identity) in moved {
+            if identity.matches(&piece) {
+                let _ = fs::remove_file(piece);
+            }
+        }
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn encrypted_zip_and_split_7z_round_trip_with_bundled_codec() -> Result<()> {
+        if std::env::var_os("CHERRY_TEST_7ZZ").is_none() {
+            return Ok(());
+        }
+        let cancel = Cancellation::default();
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let source = root.join("项目");
+        let output = root.join("staged");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let expected: Vec<_> = (0..1_300_000)
+            .scan(9_u32, |state, _| {
+                *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                Some((*state >> 24) as u8)
+            })
+            .collect();
+        let filename = "资料 [最终].bin";
+        fs::write(source.join(filename), &expected)?;
+        fs::write(source.join(".DS_Store"), b"skip")?;
+        for (format, volume) in [
+            (Format::Zip, None),
+            (Format::Zip, Some(1)),
+            (Format::SevenZip, Some(1)),
+        ] {
+            let target = tempfile::tempdir_in(&output)?;
+            let target = target.path().canonicalize()?;
+            let input = compress(
+                std::slice::from_ref(&source),
+                &target,
+                Compression {
+                    format,
+                    password: Some("fixture passphrase".into()),
+                    level: 0,
+                    volume_mib: volume,
+                    exclude_metadata: true,
+                    zip_aes: true,
+                },
+                &cancel,
+            )?;
+            if volume.is_some() {
+                assert!(input.extension().is_some_and(|part| part == "001"));
+                assert_eq!(fs::read_dir(&target)?.count(), 2);
+            }
+            let result = extract(
+                &input,
+                Destination::preview(&input, &target)?,
+                Some("fixture passphrase"),
+                &cancel,
+            )?;
+            assert_eq!(fs::read(result.path.join("项目").join(filename))?, expected);
+            assert!(!result.path.join("项目/.DS_Store").exists());
+            let incorrect = extract(
+                &input,
+                Destination::preview(&input, &target)?,
+                Some("incorrect"),
+                &cancel,
+            );
+            assert!(incorrect.is_err());
+            assert!(result.path.join("项目").join(filename).is_file());
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_outside_paths() {

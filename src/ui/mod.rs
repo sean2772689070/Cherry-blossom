@@ -282,9 +282,9 @@ impl Shell {
                     .background_executor()
                     .spawn(async move { store.migrate() })
                     .await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     workspace_for_migration.update(cx, |workspace, cx| {
-                        workspace.migration_completed(migration, cx);
+                        workspace.migration_completed(migration, window, cx);
                     })
                 });
             })

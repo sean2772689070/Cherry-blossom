@@ -124,12 +124,21 @@ pub fn receive_urls(urls: Vec<String>, preview: bool) {
                         "compress" => {
                             let _ = command.arg("--compress-finder").args(&paths).spawn();
                         }
-                        "terminal" | "open-with" | "hide" | "unhide" => {
+                        "terminal" | "open-with" | "hide" | "unhide" | "delete-direct" => {
                             let _ = command
                                 .arg("--finder-action")
                                 .arg(action)
                                 .args(&paths)
                                 .spawn();
+                        }
+                        "custom-file" | "custom-app" | "custom-directory" => {
+                            if let Some((_, id)) = url.query_pairs().find(|(key, _)| key == "id") {
+                                let _ = command
+                                    .arg("--finder-action")
+                                    .arg(format!("{action}:{id}"))
+                                    .args(&paths)
+                                    .spawn();
+                            }
                         }
                         "text" | "markdown" | "folder" | "docx" | "xlsx" | "pptx" => {
                             let _ = command.arg("--finder").arg(path).arg(action).spawn();
