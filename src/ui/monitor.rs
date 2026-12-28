@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::{
     ActiveTheme, Theme,
-    button::{Button, ButtonVariants},
     chart::LineChart,
     label::Label,
     table::{Column, DataTable, TableDelegate, TableState},
@@ -15,9 +14,6 @@ use crate::metrics::{self, Collector, ProcessGroup, Reading, Snapshot};
 
 pub struct Monitor {
     page: Page,
-    quick: bool,
-    pinned: bool,
-    acquired_focus: bool,
     collector: Arc<Mutex<Option<Collector>>>,
     snapshot: Snapshot,
     sampling: Option<Task<()>>,
@@ -26,7 +22,7 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn new(page: Page, quick: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ranking = cx.new(|cx| {
             TableState::new(Ranking::default(), window, cx)
                 .col_movable(false)
@@ -37,21 +33,8 @@ impl Monitor {
         let visibility = cx.observe_window_visibility(window, |view, visibility, window, cx| {
             view.schedule(visibility.is_visible(), window, cx);
         });
-        if quick {
-            cx.observe_window_activation(window, |view, window, _| {
-                if window.is_window_active() {
-                    view.acquired_focus = true;
-                } else if view.acquired_focus && !view.pinned {
-                    window.remove_window();
-                }
-            })
-            .detach();
-        }
         let mut state = Self {
             page,
-            quick,
-            pinned: false,
-            acquired_focus: window.is_window_active(),
             collector: Arc::new(Mutex::new(Collector::new().ok())),
             snapshot: Snapshot::default(),
             ranking,
@@ -191,7 +174,7 @@ impl Monitor {
                 peak,
             )));
 
-        let wide = !self.quick && window.viewport_size().width >= px(1000.);
+        let wide = window.viewport_size().width >= px(1000.);
         let meters = div().flex().gap_3().child(processor).child(memory);
         let stack = div().flex().flex_col().gap_3().flex_shrink_0();
         if wide {
@@ -278,67 +261,15 @@ impl Render for Monitor {
             .justify_between()
             .gap_3()
             .flex_shrink_0()
-            .child(section_title(if self.quick {
-                "快速监控"
-            } else {
-                self.page.name()
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(note(
-                        if ready {
-                            "每秒更新"
-                        } else {
-                            "正在建立采样基线…"
-                        },
-                        theme,
-                    ))
-                    .when(self.quick, |this| {
-                        this.child(
-                            Button::new("close-panel")
-                                .ghost()
-                                .icon(assets::IconName::X)
-                                .on_click(|_, window, _| window.remove_window()),
-                        )
-                    }),
-            );
-        let tabs = || {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .children(
-                    [Page::Overview, Page::Processes, Page::Hardware].map(|page| {
-                        let button =
-                            Button::new(page.name())
-                                .label(page.name())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.navigate(page, window, cx)
-                                }));
-                        if self.page == page {
-                            button.primary()
-                        } else {
-                            button.ghost()
-                        }
-                    }),
-                )
-                .child(
-                    Button::new("pin-panel")
-                        .label(if self.pinned {
-                            "取消固定"
-                        } else {
-                            "固定面板"
-                        })
-                        .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pinned = !this.pinned;
-                            cx.notify();
-                        })),
-                )
-        };
+            .child(section_title(self.page.name()))
+            .child(note(
+                if ready {
+                    "每秒更新"
+                } else {
+                    "正在建立采样基线…"
+                },
+                theme,
+            ));
         let ranking = || {
             DataTable::new(&self.ranking)
                 .accessibility_label("按内存使用排序的应用进程")
@@ -353,12 +284,10 @@ impl Render for Monitor {
             .min_h_0()
             .gap_4()
             .p_5()
-            .child(header)
-            .when(self.quick, |content| content.child(tabs()));
+            .child(header);
         content = match self.page {
             Page::Hardware => content.child(div().flex_1().min_h_0().child(self.hardware(theme))),
             Page::Processes => content.child(div().flex_1().min_h_0().child(ranking())),
-            _ if self.quick => content.child(self.overview(window, theme)),
             _ => content.child(self.overview(window, theme)).child(
                 div()
                     .flex_1()
@@ -457,7 +386,7 @@ fn rate(label: &'static str, number: Option<f64>, color: Hsla, theme: &Theme) ->
         )
 }
 
-fn chart(
+pub(super) fn chart(
     snapshot: &Snapshot,
     id: &'static str,
     label: &'static str,

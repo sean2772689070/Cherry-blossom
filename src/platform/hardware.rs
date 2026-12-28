@@ -2,7 +2,7 @@ use std::process::Command;
 
 use plist::Value;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct Hardware {
     pub gpu: Option<f64>,
     pub temperature: Option<f64>,
@@ -83,6 +83,32 @@ fn gpu_activity() -> Option<f64> {
 pub use super::fan_protocol::FanRequest;
 use super::fan_protocol::{FanCommand, SOCKET};
 
+pub fn curve_settings(store: &crate::store::Store) -> (u8, u8) {
+    let remembered = store.data.join("fan-curve.json");
+    if let Ok((start, end)) = crate::store::read_json::<(u8, u8)>(&remembered)
+        && start >= 30
+        && end <= 80
+        && end.saturating_sub(start) >= 10
+    {
+        return (start, end);
+    }
+    if let Ok(config) =
+        crate::store::read_json::<serde_json::Value>(&store.data.join("previous-v1/fan.json"))
+    {
+        let threshold = |key| {
+            config[key]
+                .as_f64()
+                .and_then(|value| (30. ..=80.).contains(&value).then_some(value.round() as u8))
+        };
+        if let (Some(start), Some(end)) = (threshold("start"), threshold("end"))
+            && end.saturating_sub(start) >= 10
+        {
+            return (start, end);
+        }
+    }
+    (50, 75)
+}
+
 pub fn request(mode: FanRequest, store: &crate::store::Store) -> anyhow::Result<String> {
     let path = store.data.join("fan-session.json");
     if matches!(mode, FanRequest::Automatic) {
@@ -93,6 +119,9 @@ pub fn request(mode: FanRequest, store: &crate::store::Store) -> anyhow::Result<
         }
     }
     let status = send(FanCommand::Set(mode))?;
+    if let FanRequest::Curve { start, end } = mode {
+        let _ = crate::store::write_json(&store.data.join("fan-curve.json"), &(start, end));
+    }
     if !matches!(mode, FanRequest::Automatic)
         && let Err(error) = crate::store::write_json(&path, &mode)
     {
@@ -125,7 +154,7 @@ fn send(command: FanCommand) -> anyhow::Result<String> {
         "风扇连接未由系统服务提供"
     );
     connection.set_write_timeout(Some(Duration::from_secs(2)))?;
-    connection.set_read_timeout(Some(Duration::from_secs(2)))?;
+    connection.set_read_timeout(Some(Duration::from_secs(10)))?;
     let message = serde_json::to_vec(&command)?;
     connection.write_all(&message)?;
     connection.shutdown(std::net::Shutdown::Write)?;

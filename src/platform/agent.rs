@@ -1,9 +1,13 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::Ordering,
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::{Duration, Instant},
 };
 
@@ -12,7 +16,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem,
 };
 use objc2_foundation::{NSString, NSTimer};
 
@@ -35,6 +39,9 @@ pub fn run(store: Store) -> Result<()> {
         return Ok(());
     }
 
+    let telemetry = Arc::new(super::monitor_link::Shared::default());
+    let _endpoint = super::monitor_link::Endpoint::start(&store, telemetry.clone())?;
+    let samples = telemetry.clone();
     let (request, jobs) = mpsc::sync_channel::<Preferences>(0);
     let (result, inbox) = mpsc::sync_channel(1);
     let sampler_store = store.clone();
@@ -45,25 +52,58 @@ pub fn run(store: Store) -> Result<()> {
                 return;
             };
             let mut last_lease = None::<Instant>;
-            while let Ok(preferences) = jobs.recv() {
+            let mut preferences = sampler_store.preferences();
+            let mut next_sample = Instant::now();
+            let mut was_paused = false;
+            loop {
+                match jobs.recv_timeout(Duration::from_secs(1)) {
+                    Ok(current) => preferences = current,
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
                 if !sampler_store.preview
                     && last_lease.is_none_or(|last| last.elapsed() >= Duration::from_secs(5))
                 {
                     super::hardware::renew(&sampler_store);
                     last_lease = Some(Instant::now());
                 }
-                let hardware = preferences.metrics.iter().any(|metric| {
-                    matches!(metric, Metric::Gpu | Metric::Temperature | Metric::Fan)
-                });
-                let snapshot = collector.poll(false, hardware);
-                if result
-                    .send(status_line(
+                let paused = super::monitor_link::paused(&sampler_store);
+                let (panel, ranking) = samples.requests();
+                if !panel && !paused && !was_paused && Instant::now() < next_sample {
+                    continue;
+                }
+                next_sample =
+                    Instant::now() + Duration::from_secs_f64(preferences.interval.clamp(1., 10.));
+                let hardware = panel
+                    || preferences.metrics.iter().any(|metric| {
+                        matches!(metric, Metric::Gpu | Metric::Temperature | Metric::Fan)
+                    });
+                let snapshot = if paused {
+                    was_paused = true;
+                    samples
+                        .snapshot
+                        .lock()
+                        .map(|value| value.clone())
+                        .unwrap_or_default()
+                } else {
+                    if std::mem::take(&mut was_paused) {
+                        collector.reset();
+                    }
+                    let snapshot = collector.poll(ranking, hardware).clone();
+                    if let Ok(mut value) = samples.snapshot.lock() {
+                        *value = snapshot.clone();
+                    }
+                    snapshot
+                };
+                if matches!(
+                    result.try_send(status_parts(
                         &preferences,
-                        snapshot,
+                        &snapshot,
                         crate::maintenance::jobs::available(&sampler_store),
-                    ))
-                    .is_err()
-                {
+                        paused,
+                    )),
+                    Err(mpsc::TrySendError::Disconnected(_))
+                ) {
                     break;
                 }
             }
@@ -90,10 +130,13 @@ pub fn run(store: Store) -> Result<()> {
         menu,
         request,
         inbox,
+        telemetry,
+        mouse_retry: Cell::new(None),
         store,
         mouse: RefCell::new(None),
         next: RefCell::new(None),
         panel: RefCell::new(None),
+        updates: RefCell::new(None),
     });
     // NSObject initializes the Rust-defined instance before AppKit callbacks.
     let controller: Retained<Agent> = unsafe { objc2::msg_send![super(controller), init] };
@@ -120,10 +163,13 @@ struct AgentState {
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     request: SyncSender<Preferences>,
-    inbox: Receiver<String>,
+    inbox: Receiver<StatusParts>,
+    telemetry: Arc<super::monitor_link::Shared>,
+    mouse_retry: Cell<Option<Instant>>,
     store: Store,
     next: RefCell<Option<Instant>>,
     panel: RefCell<Option<Child>>,
+    updates: RefCell<Option<Retained<NSMenuItem>>>,
     mouse: RefCell<Option<super::mouse::Driver>>,
 }
 
@@ -139,21 +185,26 @@ define_class!(
         #[unsafe(method(updateStatus:))]
         fn update_status(&self, _: &NSTimer) {
             let state = self.ivars();
+            if state.telemetry.quit.load(Ordering::Acquire) {
+                // The panel may have initiated this request. Allow its reply to return first.
+                self.stop_agent();
+                return;
+            }
             if let Ok(text) = state.inbox.try_recv()
                 && let Some(button) = state.item.button(self.mtm()) {
-                let width = state.store.preferences().maximum_width.clamp(120., 800.);
-                state.item.setLength(-1.0);
-                button.setTitle(&NSString::from_str(&text));
-                state.item.setLength(button.intrinsicContentSize().width.min(width));
+                update_button(&state.item, &button, &text);
+                if let Some(item) = state.updates.borrow().as_ref() {
+                    let title = if text.updates == 0 { "开发环境与版本更新".into() } else {
+                        format!("开发环境与版本更新（{}）", text.updates)
+                    };
+                    item.setTitle(&NSString::from_str(&title));
+                }
             }
-            if state.next.borrow().is_some_and(|next| next > Instant::now()) { return; }
             let preferences = state.store.preferences();
             if !state.store.preview {
-                let mut mouse = state.mouse.borrow_mut();
-                if !preferences.mouse.enabled { mouse.take(); }
-                else if let Some(driver) = mouse.as_ref() { driver.update(preferences.mouse.clone()); }
-                else { *mouse = super::mouse::Driver::start(preferences.mouse.clone(), self.mtm()).ok(); }
+                self.refresh_mouse(&preferences);
             }
+            if state.next.borrow().is_some_and(|next| next > Instant::now()) { return; }
             let interval = Duration::from_secs_f64(preferences.interval.clamp(1., 10.));
             if state.request.try_send(preferences).is_ok() {
                 state.next.replace(Some(Instant::now() + interval));
@@ -181,10 +232,12 @@ define_class!(
             if self.close_panel() { return; }
             let Some(button) = state.item.button(marker) else { return };
             let Some(window) = button.window() else { return };
-            let bounds = window.frame();
+            let bounds = window.convertRectToScreen(button.convertRect_toView(button.bounds(), None));
+            let screen = window.screen().as_deref().and_then(super::system::screen_number);
             let params = [
                 (bounds.origin.x + bounds.size.width / 2.).to_string(),
                 bounds.origin.y.to_string(),
+                screen.unwrap_or(0).to_string(),
             ];
             if let Ok(child) = launch_feature(&state.store, "--panel", &params) {
                 state.panel.replace(Some(child));
@@ -201,12 +254,22 @@ define_class!(
             let _ = launch_feature(&self.ivars().store, "--settings", &[]);
         }
 
+        #[unsafe(method(showDevelopment:))]
+        fn show_development(&self, _: &AnyObject) {
+            let _ = launch_feature(&self.ivars().store, "--development", &[]);
+        }
+
+        #[unsafe(method(toggleSampling:))]
+        fn toggle_sampling(&self, _: &AnyObject) {
+            let state = self.ivars();
+            let paused = super::monitor_link::paused(&state.store);
+            let _ = super::monitor_link::set_paused(&state.store, !paused);
+            state.next.replace(None);
+        }
+
         #[unsafe(method(stopCherry:))]
         fn stop(&self, _: &AnyObject) {
-            self.close_panel();
-            let _ = std::fs::remove_file(self.ivars().store.data.join("agent.ready"));
-            let app = NSApplication::sharedApplication(self.mtm());
-            app.terminate(None);
+            self.stop_agent();
         }
     }
 );
@@ -222,15 +285,21 @@ impl Agent {
             button.setAction(Some(sel!(statusClicked:)));
         }
         button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+        button.setUsesSingleLineMode(true);
+        button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         button.setTitle(&NSString::from_str("Cherry"));
         self.add_menu("打开系统概览", sel!(showOverview:));
         self.add_menu("监控设置", sel!(showPreferences:));
+        self.add_menu("暂停 / 恢复指标采样", sel!(toggleSampling:));
+        state.updates.replace(Some(
+            self.add_menu("开发环境与版本更新", sel!(showDevelopment:)),
+        ));
         state.menu.addItem(&NSMenuItem::separatorItem(marker));
         self.add_menu("退出菜单栏监控", sel!(stopCherry:));
         Ok(())
     }
 
-    fn add_menu(&self, title: &str, action: Sel) {
+    fn add_menu(&self, title: &str, action: Sel) -> Retained<NSMenuItem> {
         // Each registered selector takes exactly the NSMenuItem sender.
         unsafe {
             let item = self.ivars().menu.addItemWithTitle_action_keyEquivalent(
@@ -239,7 +308,76 @@ impl Agent {
                 &NSString::from_str(""),
             );
             item.setTarget(Some(self));
+            item
         }
+    }
+
+    fn refresh_mouse(&self, preferences: &Preferences) {
+        use super::mouse::{self, Runtime};
+        let state = self.ivars();
+        let mut driver = state.mouse.borrow_mut();
+        let trusted = mouse::trusted();
+        let hid_trusted = mouse::hid_trusted();
+        if !preferences.mouse.has_active_rules() || !trusted {
+            driver.take();
+            mouse::write_runtime(
+                &state.store,
+                Runtime {
+                    trusted,
+                    active: false,
+                    hid_trusted,
+                    error: None,
+                },
+            );
+            return;
+        }
+        if let Some(driver) = driver.as_ref() {
+            driver.update(preferences.mouse.clone(), hid_trusted);
+            mouse::write_runtime(
+                &state.store,
+                Runtime {
+                    trusted,
+                    active: true,
+                    hid_trusted,
+                    error: None,
+                },
+            );
+            return;
+        }
+        if state
+            .mouse_retry
+            .get()
+            .is_some_and(|previous| previous.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        state.mouse_retry.set(Some(Instant::now()));
+        let result =
+            mouse::Driver::start(preferences.mouse.clone(), state.store.clone(), self.mtm());
+        let error = match result {
+            Ok(started) => {
+                *driver = Some(started);
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        mouse::write_runtime(
+            &state.store,
+            Runtime {
+                trusted,
+                active: driver.is_some(),
+                hid_trusted,
+                error,
+            },
+        );
+    }
+
+    fn stop_agent(&self) {
+        self.close_panel();
+        self.ivars().mouse.take();
+        super::system::quit_main_windows();
+        let app = NSApplication::sharedApplication(self.mtm());
+        app.terminate(None);
     }
 
     fn close_panel(&self) -> bool {
@@ -256,7 +394,7 @@ impl Agent {
     }
 }
 
-fn launch_feature(store: &Store, feature: &str, arguments: &[String]) -> Result<Child> {
+pub fn launch_feature(store: &Store, feature: &str, arguments: &[String]) -> Result<Child> {
     let executable = std::env::current_exe()?;
     let app = executable
         .ancestors()
@@ -265,6 +403,8 @@ fn launch_feature(store: &Store, feature: &str, arguments: &[String]) -> Result<
     let host = if let Some(app) = app {
         if feature == "--panel" {
             app.join("Contents/Library/CherryPanel.app/Contents/MacOS/CherryPanel")
+        } else if matches!(feature, "--mouse-permission" | "--mouse-hid-permission") {
+            app.join("Contents/Library/LoginItems/CherryMonitor.app/Contents/MacOS/CherryMonitor")
         } else {
             app.join("Contents/MacOS/CherryBlossom")
         }
@@ -445,7 +585,104 @@ fn local_login_item(enable: bool) -> Result<String> {
     Ok("已启用本机登录时运行".into())
 }
 
-fn status_line(preferences: &Preferences, snapshot: &Snapshot, updates: usize) -> String {
+struct StatusParts {
+    metrics: Vec<String>,
+    updates: usize,
+    separator: &'static str,
+    maximum_width: f64,
+    paused: bool,
+}
+
+fn choose_status(
+    parts: &StatusParts,
+    budget: f64,
+    mut measure: impl FnMut(&str) -> f64,
+) -> (String, f64, usize) {
+    let badge = (parts.updates > 0).then(|| format!("↑{}", parts.updates));
+    for last in (1..=parts.metrics.len()).rev() {
+        let metrics = parts.metrics[..last].join(parts.separator);
+        let width = measure(&metrics);
+        if width > budget {
+            continue;
+        }
+        if let Some(badge) = &badge {
+            let title = format!("{metrics}{}{badge}", parts.separator);
+            let measured = measure(&title);
+            if measured <= budget {
+                return (title, measured, parts.metrics.len() - last);
+            }
+        }
+        return (metrics, width, parts.metrics.len() - last);
+    }
+    let title = parts
+        .metrics
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "Cherry".into());
+    let width = measure(&title).min(budget);
+    (title, width, parts.metrics.len().saturating_sub(1))
+}
+
+fn update_button(item: &NSStatusItem, button: &NSStatusBarButton, parts: &StatusParts) {
+    let screen_width = button
+        .window()
+        .and_then(|window| window.screen())
+        .map_or(1440., |screen| screen.visibleFrame().size.width);
+    let budget = parts.maximum_width.min(screen_width * 0.35).max(44.);
+    let (title, width, hidden) = choose_status(parts, budget, |text| {
+        button.setTitle(&NSString::from_str(text));
+        (button.intrinsicContentSize().width + 3.).ceil()
+    });
+    let was_paused = parts.paused;
+    let title = if was_paused {
+        let title_with_pause = format!("⏸ {title}");
+        button.setTitle(&NSString::from_str(&title_with_pause));
+        if button.intrinsicContentSize().width + 3. <= budget {
+            title_with_pause
+        } else {
+            title
+        }
+    } else {
+        title
+    };
+    let width = if was_paused && title.starts_with("⏸ ") {
+        (button.intrinsicContentSize().width + 3.)
+            .ceil()
+            .min(budget)
+    } else {
+        width
+    };
+    button.setTitle(&NSString::from_str(&title));
+    if (width - item.length()).abs() > 0.5 {
+        item.setLength(width);
+    }
+    let full = parts.metrics.join(" · ");
+    let paused = if parts.paused {
+        "指标采样已暂停 · "
+    } else {
+        ""
+    };
+    let more = if hidden > 0 {
+        format!(" · 另有 {hidden} 项因菜单栏宽度隐藏")
+    } else {
+        String::new()
+    };
+    let updates = if parts.updates > 0 {
+        format!(" · {} 项开发环境更新", parts.updates)
+    } else {
+        String::new()
+    };
+    button.setToolTip(Some(&NSString::from_str(&format!(
+        "{paused}{full}{more}{updates}"
+    ))));
+}
+
+fn status_parts(
+    preferences: &Preferences,
+    snapshot: &Snapshot,
+    updates: usize,
+    paused: bool,
+) -> StatusParts {
     let sample = snapshot.history.back().copied().unwrap_or_default();
     let parts = preferences
         .metrics
@@ -492,13 +729,37 @@ fn status_line(preferences: &Preferences, snapshot: &Snapshot, updates: usize) -
             }
         })
         .collect::<Vec<_>>();
-    let mut parts = parts;
-    if updates > 0 {
-        parts.push(format!("↑{updates}"));
+    StatusParts {
+        metrics: parts,
+        updates,
+        separator: if preferences.separators { " · " } else { "  " },
+        maximum_width: preferences.maximum_width.clamp(120., 800.),
+        paused,
     }
-    parts.join(if preferences.separators {
-        "  ·  "
-    } else {
-        "  "
-    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_whole_metrics_and_drops_badge_before_primary_values() {
+        let parts = StatusParts {
+            metrics: ["CPU 12%", "MEM 62%", "NET ↓ 11 KB/s ↑ 9 KB/s"]
+                .map(str::to_owned)
+                .into(),
+            updates: 7,
+            separator: " · ",
+            maximum_width: 320.,
+            paused: false,
+        };
+        let measure = |text: &str| text.chars().count() as f64;
+        let (title, width, hidden) = choose_status(&parts, 20., measure);
+        assert_eq!(title, "CPU 12% · MEM 62%");
+        assert_eq!(hidden, 1);
+        assert!(width <= 20.);
+        let (title, _, hidden) = choose_status(&parts, 100., measure);
+        assert!(title.ends_with(" · ↑7"));
+        assert_eq!(hidden, 0);
+    }
 }

@@ -1,22 +1,40 @@
+mod actions;
+pub mod config;
+mod logitech;
+
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeSet, HashSet},
     ffi::c_void,
     ptr::NonNull,
 };
 
-use objc2::MainThreadMarker;
+use objc2::{MainThreadMarker, rc::Retained};
+use objc2_app_kit::{NSEvent, NSRunningApplication, NSWorkspace};
+use objc2_foundation::{NSDictionary, NSPoint, NSString, NSTimer};
+use serde::{Deserialize, Serialize};
 
-use crate::store::Mouse;
+use crate::store::{self, Mouse, Store};
+use config::{Effective, Trigger, modifier_for};
 
 type Ref = *mut c_void;
 
 const WHEEL: u32 = 22;
+const KEY_DOWN: u32 = 10;
+const KEY_UP: u32 = 11;
+const FLAGS_CHANGED: u32 = 12;
+const BUTTON_EVENTS: [u32; 6] = [1, 2, 3, 4, 25, 26];
 const TAG: i64 = 0x0052_4348_5953;
 const SOURCE_USER_DATA: u32 = 42;
+const KEY_CODE: u32 = 9;
+const BUTTON_NUMBER: u32 = 3;
+const TARGET_PID: u32 = 40;
 const CONTINUOUS: u32 = 88;
-const LINE: (u32, u32) = (11, 12);
-const FIXED: (u32, u32) = (93, 94);
-const PIXELS: (u32, u32) = (96, 97);
+const PHASE: u32 = 99;
+const MOMENTUM: u32 = 123;
+const LINE: [u32; 2] = [12, 11];
+const FIXED: [u32; 2] = [94, 93];
+const POINTS: [u32; 2] = [97, 96];
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -30,8 +48,11 @@ unsafe extern "C" {
     ) -> Ref;
     fn CGEventTapEnable(port: Ref, enabled: bool);
     fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
+    fn CGEventGetDoubleValueField(event: Ref, field: u32) -> f64;
     fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     fn CGEventSetDoubleValueField(event: Ref, field: u32, value: f64);
+    fn CGEventGetLocation(event: Ref) -> NSPoint;
+    fn CGEventSetLocation(event: Ref, point: NSPoint);
     fn CGEventGetFlags(event: Ref) -> u64;
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventPost(location: u32, event: Ref);
@@ -48,6 +69,7 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: Ref) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -61,18 +83,210 @@ unsafe extern "C" {
     fn CFRelease(object: Ref);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Delta {
+    lines: f64,
+    points: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Scroll {
+    deltas: [Delta; 2],
+    continuous: bool,
+    phase: i64,
+    momentum: i64,
+    inverted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Transform {
+    immediate: [Delta; 2],
+    smooth: [f64; 2],
+}
+
+impl Scroll {
+    fn translate(
+        self,
+        settings: Effective,
+        horizontal: bool,
+        boost: bool,
+        bypass: bool,
+    ) -> Option<Transform> {
+        // Genuine trackpad gestures and their momentum retain the OS direction.
+        if self.continuous && (self.phase != 0 || self.momentum != 0 || !settings.high_resolution) {
+            return None;
+        }
+        let mut deltas = self.deltas;
+        if horizontal && deltas[0].lines == 0. && deltas[0].points == 0. {
+            deltas.swap(0, 1);
+        }
+        let (x, y) = settings.signs(self.inverted);
+        let gain = settings.speed * if boost { 2. } else { 1. };
+        let mut smooth = [0.; 2];
+        let mut immediate = deltas;
+        for (axis, sign) in [x, y].into_iter().enumerate() {
+            let Delta { lines, points } = deltas[axis];
+            if (lines == 0. && points == 0.)
+                || (lines.abs() < 1. && points.abs() < settings.dead_zone)
+            {
+                immediate[axis] = Delta {
+                    lines: 0.,
+                    points: 0.,
+                };
+                continue;
+            }
+            let use_smoothing = if axis == 0 {
+                settings.smooth.0
+            } else {
+                settings.smooth.1
+            };
+            if use_smoothing && !bypass {
+                let points = if points == 0. {
+                    lines * settings.step
+                } else if lines != 0. {
+                    points.signum() * points.abs().max(settings.step * lines.abs())
+                } else {
+                    points
+                };
+                smooth[axis] = (points * gain * sign).clamp(-1600., 1600.);
+                immediate[axis] = Delta {
+                    lines: 0.,
+                    points: 0.,
+                };
+            } else {
+                immediate[axis] = Delta {
+                    lines: lines * sign,
+                    points: points * sign,
+                };
+            }
+        }
+        Some(Transform { immediate, smooth })
+    }
+}
+
 #[derive(Default)]
 struct Motion {
-    x: f64,
-    y: f64,
+    remaining: [f64; 2],
+    duration: f64,
+    location: NSPoint,
+    phase: bool,
+    sent: bool,
+    pid: i32,
     flags: u64,
 }
 
+impl Motion {
+    fn frame(&mut self) -> (i32, i32) {
+        let portion = 1. - (-1. / (self.duration.max(0.5) * 2.4)).exp();
+        let mut amounts = [0; 2];
+        for (distance, emitted) in self.remaining.iter_mut().zip(&mut amounts) {
+            if distance.abs() >= 0.5 {
+                *emitted =
+                    (distance.signum() * (distance.abs() * portion).round().max(1.)).round() as i32;
+                *distance -= f64::from(*emitted);
+            } else {
+                *distance = 0.;
+            }
+        }
+        (amounts[0], amounts[1])
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Runtime {
+    pub trusted: bool,
+    pub active: bool,
+    pub hid_trusted: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum RecordKind {
+    Trigger,
+    Shortcut,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Recording {
+    pub id: uuid::Uuid,
+    pub kind: RecordKind,
+    pub expires: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Recorded {
+    pub id: uuid::Uuid,
+    pub trigger: Trigger,
+    pub flags: u64,
+}
+
+pub fn read_runtime(store: &Store) -> Runtime {
+    store::read_json(&store.data.join("mouse-runtime.json")).unwrap_or_default()
+}
+
+pub fn write_runtime(store: &Store, runtime: Runtime) {
+    if read_runtime(store) != runtime {
+        let _ = store::write_json(&store.data.join("mouse-runtime.json"), &runtime);
+    }
+}
+
+pub fn trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+pub fn hid_trusted() -> bool {
+    logitech::trusted()
+}
+
+pub fn prompt_hid() -> bool {
+    logitech::request_access()
+}
+
+pub fn prompt_accessibility() -> bool {
+    let prompt = NSString::from_str("AXTrustedCheckOptionPrompt");
+    let enabled = objc2_foundation::NSNumber::new_bool(true);
+    let options = NSDictionary::from_slices(&[&*prompt], &[&*enabled]);
+    unsafe { AXIsProcessTrustedWithOptions(std::ptr::from_ref(&*options).cast_mut().cast()) }
+}
+
+fn epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn start_recording(store: &Store, kind: RecordKind) -> anyhow::Result<Recording> {
+    let request = Recording {
+        id: uuid::Uuid::new_v4(),
+        kind,
+        expires: epoch() + 15,
+    };
+    store::write_json(&store.data.join("mouse-recording.json"), &request)?;
+    Ok(request)
+}
+
+pub fn recorded(store: &Store, request: &Recording) -> Option<Recorded> {
+    store::read_json::<Recorded>(&store.data.join("mouse-recorded.json"))
+        .ok()
+        .filter(|result| result.id == request.id)
+}
+
 struct State {
+    store: Store,
     settings: RefCell<Mouse>,
     motion: RefCell<Motion>,
-    timer: RefCell<Option<objc2::rc::Retained<objc2_foundation::NSTimer>>>,
+    held: RefCell<HashSet<Trigger>>,
+    suppressed: RefCell<HashSet<Trigger>>,
+    recording: RefCell<Option<Recording>>,
+    consumed_record: Cell<Option<uuid::Uuid>>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
     port: Cell<Option<NonNull<c_void>>>,
+    logitech: RefCell<Option<logitech::Worker>>,
+    logitech_pressed: RefCell<BTreeSet<u16>>,
+    input_timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
 pub struct Driver {
@@ -81,29 +295,40 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn start(settings: Mouse, _: MainThreadMarker) -> anyhow::Result<Self> {
+    pub fn start(settings: Mouse, store: Store, _: MainThreadMarker) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            unsafe { AXIsProcessTrusted() },
+            trusted(),
             "请在系统设置中允许 Cherry blossom 菜单栏访问辅助功能"
         );
         let mut state = Box::new(State {
+            store,
             settings: RefCell::new(settings),
             motion: RefCell::new(Motion::default()),
+            held: RefCell::new(HashSet::new()),
+            suppressed: RefCell::new(HashSet::new()),
+            recording: RefCell::new(None),
+            consumed_record: Cell::new(None),
             timer: RefCell::new(None),
             port: Cell::new(None),
+            logitech: RefCell::new(None),
+            logitech_pressed: RefCell::new(BTreeSet::new()),
+            input_timer: RefCell::new(None),
         });
-        // Both the CF run loop source and the input timer run on this thread.
-        // The boxed state remains alive until the run loop source is removed.
+        let event_mask = BUTTON_EVENTS
+            .into_iter()
+            .chain([WHEEL, KEY_DOWN, KEY_UP, FLAGS_CHANGED])
+            .fold(0_u64, |mask, event| mask | (1_u64 << event));
+        // The source and timer run on the main thread and retain access to the boxed state.
         unsafe {
             let port = NonNull::new(CGEventTapCreate(
                 1,
                 0,
                 0,
-                1 << WHEEL,
+                event_mask,
                 receive,
                 std::ptr::from_mut(&mut *state).cast(),
             ))
-            .ok_or_else(|| anyhow::anyhow!("无法注册鼠标事件"))?;
+            .ok_or_else(|| anyhow::anyhow!("系统没有允许接管输入事件"))?;
             let Some(source) = NonNull::new(CFMachPortCreateRunLoopSource(
                 std::ptr::null_mut(),
                 port.as_ptr(),
@@ -115,22 +340,46 @@ impl Driver {
             state.port.set(Some(port));
             CFRunLoopAddSource(CFRunLoopGetMain(), source.as_ptr(), kCFRunLoopCommonModes);
             CGEventTapEnable(port.as_ptr(), true);
+            start_input_timer(&state);
             Ok(Self { state, source })
         }
     }
 
-    pub fn update(&self, settings: Mouse) {
-        self.state.settings.replace(settings);
+    pub fn update(&self, settings: Mouse, hid_allowed: bool) {
+        if hid_allowed && self.state.logitech.borrow().is_none() {
+            self.state.logitech.replace(Some(logitech::Worker::start()));
+        } else if !hid_allowed {
+            self.state.logitech.take();
+            for code in std::mem::take(&mut *self.state.logitech_pressed.borrow_mut()) {
+                self.state
+                    .held
+                    .borrow_mut()
+                    .remove(&Trigger::Logitech(code));
+            }
+        }
+        if *self.state.settings.borrow() != settings {
+            self.state.settings.replace(settings);
+            finish(&self.state);
+        }
+        let request =
+            store::read_json::<Recording>(&self.state.store.data.join("mouse-recording.json"))
+                .ok()
+                .filter(|record| {
+                    record.expires >= epoch() && Some(record.id) != self.state.consumed_record.get()
+                });
+        self.state.recording.replace(request);
     }
 }
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        if let Some(timer) = self.state.timer.take() {
+        if let Some(timer) = self.state.input_timer.take() {
             timer.invalidate();
         }
+        self.state.logitech.take();
+        finish(&self.state);
         if let Some(port) = self.state.port.take() {
-            // Stop callbacks before dropping the memory they reference.
+            // Remove the native callback before its user data is dropped.
             unsafe {
                 CGEventTapEnable(port.as_ptr(), false);
                 CFRunLoopRemoveSource(
@@ -146,133 +395,435 @@ impl Drop for Driver {
     }
 }
 
+fn active_app(event: Ref) -> (i32, String) {
+    let target = (integer(event, TARGET_PID) as i32).max(0);
+    let app = if target > 0 {
+        NSRunningApplication::runningApplicationWithProcessIdentifier(target)
+    } else {
+        None
+    }
+    .or_else(|| NSWorkspace::sharedWorkspace().frontmostApplication());
+    app.map_or((target, String::new()), |app| {
+        (
+            app.processIdentifier(),
+            app.bundleIdentifier()
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+        )
+    })
+}
+
+fn integer(event: Ref, field: u32) -> i64 {
+    // Only called synchronously with a live CGEvent.
+    unsafe { CGEventGetIntegerValueField(event, field) }
+}
+
+fn direction_inverted(event: Ref, marker: MainThreadMarker) -> bool {
+    // The borrowed event is retained for the duration of the AppKit wrapper.
+    let _ = marker;
+    let event = unsafe { &*event.cast::<objc2_core_graphics::CGEvent>() };
+    NSEvent::eventWithCGEvent(event).is_some_and(|event| event.isDirectionInvertedFromDevice())
+}
+
 extern "C" fn receive(_: Ref, kind: u32, event: Ref, context: Ref) -> Ref {
-    // Core Graphics delivers these callbacks only from the attached main run loop.
     let state = unsafe { &*context.cast::<State>() };
-    if kind != WHEEL {
+    let Some(marker) = MainThreadMarker::new() else {
+        return event;
+    };
+    if kind == u32::MAX || kind == u32::MAX - 1 {
+        state.held.borrow_mut().clear();
+        state.suppressed.borrow_mut().clear();
         if let Some(port) = state.port.get() {
             unsafe { CGEventTapEnable(port.as_ptr(), true) };
         }
         return event;
     }
-    let flags = unsafe { CGEventGetFlags(event) };
-    let preferences = state.settings.borrow();
-    let front_app = objc2_app_kit::NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .and_then(|app| app.bundleIdentifier())
-        .map(|identifier| identifier.to_string());
-    if flags & (1 << 20) != 0
-        || front_app.is_some_and(|app| preferences.excluded_bundle_ids.contains(&app))
-        || unsafe {
-            CGEventGetIntegerValueField(event, SOURCE_USER_DATA) == TAG
-                || CGEventGetIntegerValueField(event, CONTINUOUS) != 0
-        }
-    {
+    if event.is_null() || integer(event, SOURCE_USER_DATA) == TAG {
         return event;
     }
-    let reverse = flags & (1 << 17) == 0;
-    let scale = preferences.speed * if flags & (1 << 19) != 0 { 2. } else { 1. };
-    let direction = |configured| if configured && reverse { -scale } else { scale };
-    let mut motion = state.motion.borrow_mut();
-    motion.flags = flags;
-    // Transform the packet's integer, fixed-point and pixel scroll representations together.
-    unsafe {
-        adjust(
-            event,
-            LINE.0,
-            FIXED.0,
-            PIXELS.0,
-            direction(preferences.reverse_vertical),
-            preferences.smooth_vertical,
-            &mut motion.y,
-        );
-        adjust(
-            event,
-            LINE.1,
-            FIXED.1,
-            PIXELS.1,
-            direction(preferences.reverse_horizontal),
-            preferences.smooth_horizontal,
-            &mut motion.x,
-        );
+    let flags = unsafe { CGEventGetFlags(event) };
+    if kind != WHEEL {
+        return receive_button(state, kind, event, flags);
     }
-    let active = motion.x.abs() >= 1. || motion.y.abs() >= 1.;
-    drop(motion);
-    if active && state.timer.borrow().is_none() {
-        let address = context as usize;
-        let tick = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-            // The timer is invalidated before the main-thread Driver releases State.
-            let state = unsafe { &*(address as *const State) };
-            emit(state);
-        });
-        // The copied block refers to State for the timer's main-thread lifetime.
-        let timer = unsafe {
-            objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
-                1. / 60.,
-                true,
-                &tick,
-            )
-        };
-        state.timer.replace(Some(timer));
+    let (pid, app) = active_app(event);
+    let Some(settings) = state.settings.borrow().effective(&app) else {
+        finish(state);
+        return event;
+    };
+    let held = state.held.borrow();
+    let active = |key: Option<Trigger>| {
+        key.is_some_and(|trigger| {
+        held.contains(&trigger) || matches!(trigger, Trigger::Key(code) if modifier_for(code).is_some_and(|mask| flags & mask != 0))
+    })
+    };
+    let packet = Scroll {
+        deltas: std::array::from_fn(|axis| {
+            let fixed = unsafe { CGEventGetDoubleValueField(event, FIXED[axis]) };
+            Delta {
+                lines: if fixed == 0. {
+                    integer(event, LINE[axis]) as f64
+                } else {
+                    fixed
+                },
+                points: integer(event, POINTS[axis]) as f64,
+            }
+        }),
+        continuous: integer(event, CONTINUOUS) != 0,
+        phase: integer(event, PHASE),
+        momentum: integer(event, MOMENTUM),
+        inverted: direction_inverted(event, marker),
+    };
+    let horizontal = active(settings.keys.horizontal);
+    let bypass = active(settings.keys.bypass);
+    let boost = active(settings.keys.boost);
+    drop(held);
+    let Some(output) = packet.translate(settings, horizontal, boost, bypass) else {
+        finish(state);
+        return event;
+    };
+    if bypass {
+        finish(state);
     }
-    event
-}
-
-unsafe fn adjust(
-    event: Ref,
-    line: u32,
-    fixed: u32,
-    pixel: u32,
-    gain: f64,
-    smooth: bool,
-    accumulator: &mut f64,
-) {
-    unsafe {
-        let lines = CGEventGetIntegerValueField(event, line) as f64;
-        let points = CGEventGetIntegerValueField(event, pixel) as f64;
-        if smooth {
-            *accumulator = (*accumulator + if points == 0. { lines * 12. } else { points } * gain)
-                .clamp(-1600., 1600.);
-            CGEventSetIntegerValueField(event, line, 0);
-            CGEventSetDoubleValueField(event, fixed, 0.);
-            CGEventSetIntegerValueField(event, pixel, 0);
-        } else {
-            CGEventSetIntegerValueField(event, line, (lines * gain).round() as i64);
-            CGEventSetDoubleValueField(event, fixed, lines * gain);
-            CGEventSetIntegerValueField(event, pixel, (points * gain).round() as i64);
+    let changed = output.smooth != [0.; 2] || packet.deltas != output.immediate;
+    if !changed {
+        return event;
+    }
+    let mut wrote = false;
+    for (axis, delta) in output.immediate.into_iter().enumerate() {
+        wrote |= delta.points != 0. || delta.lines != 0.;
+        unsafe {
+            CGEventSetIntegerValueField(event, LINE[axis], delta.lines.round() as i64);
+            CGEventSetDoubleValueField(event, FIXED[axis], delta.lines);
+            CGEventSetIntegerValueField(event, POINTS[axis], delta.points.round() as i64);
         }
     }
+    if output.smooth != [0.; 2] {
+        let location = unsafe { CGEventGetLocation(event) };
+        let rebased = {
+            let motion = state.motion.borrow();
+            motion.pid != pid || motion.phase != settings.trackpad
+        };
+        if rebased {
+            finish(state);
+        }
+        let mut motion = state.motion.borrow_mut();
+        motion.location = location;
+        motion.flags = flags;
+        motion.duration = settings.duration;
+        motion.phase = settings.trackpad;
+        motion.pid = pid;
+        for (pending, delta) in motion.remaining.iter_mut().zip(output.smooth) {
+            if delta != 0. && pending.signum() != delta.signum() {
+                *pending = 0.;
+            }
+            *pending = (*pending + delta).clamp(-1600., 1600.);
+        }
+        drop(motion);
+        start_timer(state);
+    }
+    if wrote { event } else { std::ptr::null_mut() }
+}
+
+fn receive_button(state: &State, kind: u32, event: Ref, flags: u64) -> Ref {
+    let key = matches!(kind, KEY_DOWN | KEY_UP | FLAGS_CHANGED);
+    let code = if key {
+        integer(event, KEY_CODE)
+    } else {
+        integer(event, BUTTON_NUMBER)
+    };
+    let Ok(code) = u16::try_from(code) else {
+        return event;
+    };
+    let trigger = if key {
+        Trigger::Key(code)
+    } else {
+        Trigger::Button(code)
+    };
+    let modifier = key && modifier_for(code).is_some();
+    let down = match kind {
+        KEY_DOWN | 1 | 3 | 25 => true,
+        FLAGS_CHANGED => modifier_for(code).is_some_and(|mask| flags & mask != 0),
+        _ => false,
+    };
+    if !down {
+        state.held.borrow_mut().remove(&trigger);
+        if state.suppressed.borrow_mut().remove(&trigger) {
+            return std::ptr::null_mut();
+        }
+        return event;
+    }
+    if !state.held.borrow_mut().insert(trigger) {
+        return if state.suppressed.borrow().contains(&trigger) {
+            std::ptr::null_mut()
+        } else {
+            event
+        };
+    }
+    if maybe_record(state, trigger, flags, modifier) {
+        state.suppressed.borrow_mut().insert(trigger);
+        return std::ptr::null_mut();
+    }
+    // Standalone modifier keys continue to reach the OS. Chords can still
+    // use them as holds and individual non-modifier keys can be remapped.
+    if modifier {
+        return event;
+    }
+    let (_, app) = active_app(event);
+    let action = state.settings.borrow().binding(&app, trigger).cloned();
+    if let Some(action) = action {
+        state.suppressed.borrow_mut().insert(trigger);
+        actions::execute(action);
+        std::ptr::null_mut()
+    } else {
+        event
+    }
+}
+
+fn maybe_record(state: &State, trigger: Trigger, flags: u64, modifier: bool) -> bool {
+    let mut request = state.recording.borrow_mut();
+    let Some(active) = request.as_ref() else {
+        return false;
+    };
+    if active.expires < epoch() {
+        request.take();
+        return false;
+    }
+    if matches!(trigger, Trigger::Button(0 | 1)) {
+        return false;
+    }
+    if active.kind == RecordKind::Shortcut && (!matches!(trigger, Trigger::Key(_)) || modifier) {
+        return false;
+    }
+    if trigger == Trigger::Key(53) {
+        state.consumed_record.set(Some(active.id));
+        request.take();
+        return false;
+    }
+    let result = Recorded {
+        id: active.id,
+        trigger,
+        flags,
+    };
+    state.consumed_record.set(Some(active.id));
+    request.take();
+    let _ = store::write_json(&state.store.data.join("mouse-recorded.json"), &result);
+    !modifier
+}
+
+fn start_input_timer(state: &State) {
+    let address = std::ptr::from_ref(state) as usize;
+    let tick = block2::RcBlock::new(move |_: NonNull<NSTimer>| {
+        // The driver invalidates this timer before releasing State.
+        update_hid(unsafe { &*(address as *const State) });
+    });
+    let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(0.032, true, &tick) };
+    timer.setTolerance(0.008);
+    unsafe {
+        objc2_foundation::NSRunLoop::mainRunLoop()
+            .addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
+    }
+    state.input_timer.replace(Some(timer));
+}
+
+fn update_hid(state: &State) {
+    let mut worker = state.logitech.borrow_mut();
+    let Some(worker) = worker.as_mut() else {
+        return;
+    };
+    let app = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|app| app.bundleIdentifier())
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let settings = state.settings.borrow();
+    let recording =
+        state.recording.borrow().as_ref().is_some_and(|request| {
+            request.expires >= epoch() && request.kind == RecordKind::Trigger
+        });
+    let mut controls = BTreeSet::new();
+    if let Some(effective) = settings.effective(&app) {
+        let profile = settings.profiles.get(app.as_str());
+        let holds = [
+            effective.keys.horizontal,
+            effective.keys.boost,
+            effective.keys.bypass,
+        ];
+        for trigger in holds.into_iter().flatten().chain(
+            settings
+                .bindings
+                .iter()
+                .chain(profile.into_iter().flat_map(|item| &item.bindings))
+                .map(|binding| binding.trigger)
+                .filter(|trigger| settings.binding(&app, *trigger).is_some()),
+        ) {
+            if let Trigger::Logitech(code) = trigger {
+                controls.insert(code);
+            }
+        }
+    }
+    worker.select(logitech::Selection {
+        recording,
+        controls,
+    });
+    for pressed in worker.pressed.try_iter() {
+        let mut previous = state.logitech_pressed.borrow_mut();
+        for &code in previous.difference(&pressed) {
+            state.held.borrow_mut().remove(&Trigger::Logitech(code));
+        }
+        for &code in pressed.difference(&previous) {
+            let trigger = Trigger::Logitech(code);
+            state.held.borrow_mut().insert(trigger);
+            if !maybe_record(state, trigger, 0, false)
+                && let Some(action) = settings.binding(&app, trigger).cloned()
+            {
+                actions::execute(action);
+            }
+        }
+        *previous = pressed;
+    }
+}
+
+fn start_timer(state: &State) {
+    if state.timer.borrow().is_some() {
+        return;
+    }
+    let address = std::ptr::from_ref(state) as usize;
+    let tick = block2::RcBlock::new(move |_: NonNull<NSTimer>| {
+        // Driver invalidates this main-thread timer before releasing State.
+        emit(unsafe { &*(address as *const State) });
+    });
+    let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(1. / 120., true, &tick) };
+    unsafe {
+        objc2_foundation::NSRunLoop::mainRunLoop()
+            .addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
+    }
+    state.timer.replace(Some(timer));
 }
 
 fn emit(state: &State) {
     let mut motion = state.motion.borrow_mut();
-    let step = |value: f64| {
-        if value.abs() < 1. {
-            0
-        } else {
-            (value * 0.22).round().abs().max(1.) as i32 * value.signum() as i32
-        }
-    };
-    let (x, y) = (step(motion.x), step(motion.y));
+    let (x, y) = motion.frame();
     if x == 0 && y == 0 {
-        *motion = Motion::default();
-        if let Some(timer) = state.timer.take() {
-            timer.invalidate();
-        }
+        drop(motion);
+        finish(state);
         return;
     }
-    motion.x -= f64::from(x);
-    motion.y -= f64::from(y);
-    let flags = motion.flags;
-    drop(motion);
-    // Publish a tagged continuous scroll event so the input callback excludes it.
+    let phase = if !motion.phase {
+        0
+    } else if motion.sent {
+        2
+    } else {
+        1
+    };
+    post_scroll(x, y, phase, motion.location, motion.flags);
+    motion.sent = true;
+}
+
+fn finish(state: &State) {
+    if let Some(timer) = state.timer.take() {
+        timer.invalidate();
+    }
+    let motion = state.motion.take();
+    if motion.phase && motion.sent {
+        post_scroll(0, 0, 4, motion.location, motion.flags);
+    }
+}
+
+fn post_scroll(x: i32, y: i32, phase: i64, location: NSPoint, flags: u64) {
     unsafe {
         let event = CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), 0, 2, y, x, 0);
-        if !event.is_null() {
-            CGEventSetIntegerValueField(event, SOURCE_USER_DATA, TAG);
-            CGEventSetFlags(event, flags);
-            CGEventPost(1, event);
-            CFRelease(event);
+        if event.is_null() {
+            return;
         }
+        CGEventSetIntegerValueField(event, SOURCE_USER_DATA, TAG);
+        CGEventSetIntegerValueField(event, CONTINUOUS, 1);
+        CGEventSetIntegerValueField(event, PHASE, phase);
+        CGEventSetLocation(event, location);
+        CGEventSetFlags(event, flags);
+        CGEventPost(1, event);
+        CFRelease(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::mouse::config::{AppProfile, Direction};
+
+    fn wheel(is_inverted: bool) -> Scroll {
+        let multiplier = if is_inverted { -1. } else { 1. };
+        Scroll {
+            deltas: [
+                Delta {
+                    lines: 0.,
+                    points: 0.,
+                },
+                Delta {
+                    lines: multiplier,
+                    points: 10. * multiplier,
+                },
+            ],
+            continuous: false,
+            phase: 0,
+            momentum: 0,
+            inverted: is_inverted,
+        }
+    }
+
+    #[test]
+    fn windows_direction_is_independent_of_natural_scrolling() {
+        let mut preferences = Mouse::default();
+        preferences.windows_preset();
+        let active = preferences.effective("").unwrap();
+        for inverted in [false, true] {
+            let output = wheel(inverted)
+                .translate(active, false, false, false)
+                .unwrap();
+            assert_eq!(output.smooth, [0., active.step * active.speed]);
+            let output = wheel(inverted)
+                .translate(active, false, false, true)
+                .unwrap();
+            assert_eq!(output.immediate[1].points, 10.);
+        }
+    }
+
+    #[test]
+    fn trackpad_phases_pass_through_and_shift_redirects_a_wheel() {
+        let mut preferences = Mouse::default();
+        preferences.windows_preset();
+        preferences.high_resolution = true;
+        let active = preferences.effective("").unwrap();
+        let output = wheel(false).translate(active, true, true, false).unwrap();
+        assert_eq!(output.smooth, [2. * active.step * active.speed, 0.]);
+        let trackpad = Scroll {
+            continuous: true,
+            phase: 2,
+            ..wheel(true)
+        };
+        assert!(trackpad.translate(active, false, false, false).is_none());
+    }
+
+    #[test]
+    fn app_profile_can_override_one_axis_or_disable_processing() {
+        let mut preferences = Mouse::default();
+        preferences.windows_preset();
+        preferences.profiles.insert(
+            "com.example.editor".into(),
+            AppProfile {
+                direction: Some(Direction::Natural),
+                smooth_horizontal: Some(false),
+                ..AppProfile::default()
+            },
+        );
+        let profile = preferences.effective("com.example.editor").unwrap();
+        let output = wheel(false).translate(profile, true, false, false).unwrap();
+        assert_eq!(output.smooth, [0., 0.]);
+        assert_eq!(output.immediate[0].points, -10.);
+        preferences
+            .profiles
+            .get_mut("com.example.editor")
+            .unwrap()
+            .excluded = true;
+        assert!(preferences.effective("com.example.editor").is_none());
     }
 }

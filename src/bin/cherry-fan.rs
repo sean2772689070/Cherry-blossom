@@ -97,7 +97,7 @@ fn serve() -> Result<()> {
                             let (reply, answer) = mpsc::sync_channel(1);
                             send.try_send((serde_json::from_slice(&input)?, reply))
                                 .context("control service busy")?;
-                            answer.recv_timeout(Duration::from_millis(1250))?
+                            answer.recv_timeout(Duration::from_secs(9))?
                         })();
                         let (ok, reply) = match result {
                             Ok(reply) => (true, reply),
@@ -160,10 +160,10 @@ impl Control {
     fn command(&mut self, command: FanCommand) -> Result<String> {
         match command {
             FanCommand::Status => {
-                let control = if self.hardware.number(MODE) == Some(0.) {
-                    "auto"
-                } else {
-                    "manual"
+                let control = match self.hardware.number(MODE) {
+                    Some(0. | 3.) => "auto",
+                    Some(1.) => "manual",
+                    _ => "unknown",
                 };
                 let rpm = self.hardware.number(*b"F0Ac").context("风扇读数不可用")?;
                 Ok(format!("mode={control} rpm={rpm:.0}"))
@@ -212,37 +212,49 @@ impl Control {
     }
 
     fn start_manual(&self, rpm: f64) -> Result<()> {
-        let native = self.hardware.set(MODE, 1.0) && self.hardware.number(MODE) == Some(1.0);
-        if !native {
-            ensure!(
-                self.conditions().is_ok() && self.hardware.set(TEST, 1.0),
-                "固件拒绝手动模式"
-            );
-            for _ in 0..10 {
-                self.conditions()?;
-                self.hardware.set(MODE, 1.0);
-                if self.hardware.number(MODE) == Some(1.0) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+        self.conditions()?;
+        let _ = self.hardware.set(MODE, 1.);
+        let mut ready = self.await_manual(false, 20, 50)?;
+        if !ready {
+            // The mode write can take effect even when the firmware declined the toggle.
+            self.conditions()?;
+            let _ = self.hardware.set(TEST, 1.);
+            ready = self.await_manual(true, 60, 100)?;
         }
-        ensure!(
-            self.hardware.number(MODE) == Some(1.) && self.conditions().is_ok(),
-            "固件未确认手动模式"
-        );
-        ensure!(
-            self.hardware.set(TARGET, rpm)
+        ensure!(ready, "固件未确认手动模式");
+        self.conditions()?;
+        let _ = self.hardware.set(TARGET, rpm);
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(50));
+            self.conditions()?;
+            if self.hardware.number(MODE) == Some(1.)
                 && self
                     .hardware
                     .number(TARGET)
-                    .is_some_and(|read| (read - rpm).abs() <= 2.0),
-            "固件未确认目标转速"
-        );
-        Ok(())
+                    .is_some_and(|read| (read - rpm).abs() <= 2.)
+            {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("固件未确认目标转速")
+    }
+
+    fn await_manual(&self, repeat_write: bool, attempts: usize, milliseconds: u64) -> Result<bool> {
+        for _ in 0..attempts {
+            if self.hardware.number(MODE) == Some(1.) {
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(milliseconds));
+            self.conditions()?;
+            if repeat_write {
+                let _ = self.hardware.set(MODE, 1.);
+            }
+        }
+        Ok(self.hardware.number(MODE) == Some(1.))
     }
 
     fn conditions(&self) -> Result<(f64, f64, f64)> {
+        ensure!(!STOP.load(Ordering::Relaxed), "风扇服务正在退出");
         let temperature = [
             *b"Tp01", *b"Tp05", *b"Tp09", *b"Tp0D", *b"Tp0Y", *b"Tp0b", *b"Tp0e", *b"Te05",
             *b"Te0S",
@@ -289,7 +301,12 @@ impl Control {
                 self.restore();
                 return;
             };
-            if self.hardware.number(MODE) != Some(1.0) {
+            if self.hardware.number(MODE) != Some(1.0)
+                || !self
+                    .hardware
+                    .number(*b"F0Ac")
+                    .is_some_and(|rpm| rpm.is_finite() && rpm >= 100.)
+            {
                 self.restore();
                 return;
             }
@@ -310,14 +327,20 @@ impl Control {
 
     fn restore(&mut self) {
         self.lease = None;
-        if self.hardware.number(MODE) != Some(0.) {
+        if !matches!(self.hardware.number(MODE), Some(0. | 3.)) {
             self.hardware.set(MODE, 0.);
         }
         if self.hardware.number(TEST).is_some_and(|value| value != 0.) {
             self.hardware.set(TEST, 0.);
         }
-        self.restoring = self.hardware.number(MODE) != Some(0.)
-            || self.hardware.number(TEST).is_some_and(|value| value != 0.);
+        for _ in 0..12 {
+            if matches!(self.hardware.number(MODE), Some(0. | 3.)) {
+                self.restoring = false;
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.restoring = true;
     }
 }
 

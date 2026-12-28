@@ -92,32 +92,7 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Mouse {
-    pub enabled: bool,
-    pub reverse_horizontal: bool,
-    pub reverse_vertical: bool,
-    pub smooth_horizontal: bool,
-    pub smooth_vertical: bool,
-    pub speed: f64,
-    #[serde(alias = "excludedBundleIDs")]
-    pub excluded_bundle_ids: Vec<String>,
-}
-
-impl Default for Mouse {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            reverse_horizontal: false,
-            reverse_vertical: true,
-            smooth_horizontal: false,
-            smooth_vertical: false,
-            speed: 1.0,
-            excluded_bundle_ids: Vec::new(),
-        }
-    }
-}
+pub use crate::platform::mouse::config::Mouse;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

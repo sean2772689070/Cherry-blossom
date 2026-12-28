@@ -6,7 +6,7 @@ umask 077
 bundle='/Applications/Cherry blossom.app'
 new_label='local.sean.MiniCare.fan'
 old_label='com.sean.MiniCare.privileged'
-source="$bundle/Contents/Library/CherryFan"
+source="${2:-$bundle/Contents/Library/CherryFan}"
 old_plist="/Library/LaunchDaemons/$old_label.plist"
 old_executable="/Library/PrivilegedHelperTools/$old_label"
 new_plist="/Library/LaunchDaemons/$new_label.plist"
@@ -15,7 +15,11 @@ new_executable="/Library/PrivilegedHelperTools/$new_label"
 identity="${1:-}"
 [[ "$EUID" == 0 && "$identity" =~ '^[A-Fa-f0-9]{40}$' ]]
 [[ -f "$source" && ! -L "$source" ]]
-[[ ! -e "$new_plist" && ! -L "$new_plist" && ! -e "$new_executable" && ! -L "$new_executable" ]]
+[[ ! -L "$new_plist" && ! -L "$new_executable" ]]
+if [[ -e "$new_plist" || -e "$new_executable" ]]; then
+  [[ -f "$new_plist" && -f "$new_executable" && "$(/usr/bin/stat -f '%u' "$new_plist")" == 0 ]]
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$new_plist")" == "$new_label" ]]
+fi
 
 backup_root='/Library/Application Support/Cherry blossom Rollback'
 if [[ ! -e "$backup_root" ]]; then
@@ -43,6 +47,7 @@ PLIST
 
 old_stopped=false
 new_staged=false
+existing_stopped=false
 committed=false
 rollback() {
   if [[ "$committed" == false ]]; then
@@ -50,6 +55,11 @@ rollback() {
       /bin/launchctl bootout "system/$new_label" 2>/dev/null || true
       [[ ! -e "$new_plist" ]] || /bin/mv "$new_plist" "$backup/failed.plist"
       [[ ! -e "$new_executable" ]] || /bin/mv "$new_executable" "$backup/failed-helper"
+    fi
+    [[ ! -e "$backup/previous-helper" ]] || /bin/mv "$backup/previous-helper" "$new_executable"
+    [[ ! -e "$backup/previous.plist" ]] || /bin/mv "$backup/previous.plist" "$new_plist"
+    if [[ "$existing_stopped" == true && -f "$new_plist" ]]; then
+      /bin/launchctl bootstrap system "$new_plist" || true
     fi
     [[ ! -e "$backup/$old_label" ]] || /bin/mv "$backup/$old_label" "$old_executable"
     [[ ! -e "$backup/$old_label.plist" ]] || /bin/mv "$backup/$old_label.plist" "$old_plist"
@@ -72,6 +82,16 @@ fi
 if [[ -e "$old_executable" ]]; then
   [[ ! -L "$old_executable" && "$(/usr/bin/stat -f '%u' "$old_executable")" == 0 ]]
   /bin/mv "$old_executable" "$backup/$old_label"
+fi
+
+if [[ -e "$new_plist" ]]; then
+  /usr/bin/codesign --verify --strict -R="$requirement" "$new_executable"
+  if /bin/launchctl print "system/$new_label" >/dev/null 2>&1; then
+    /bin/launchctl bootout "system/$new_label"
+    existing_stopped=true
+  fi
+  /bin/mv "$new_plist" "$backup/previous.plist"
+  /bin/mv "$new_executable" "$backup/previous-helper"
 fi
 
 new_staged=true

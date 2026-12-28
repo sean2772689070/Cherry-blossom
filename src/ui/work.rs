@@ -952,7 +952,7 @@ impl Render for Workspace {
             content = content.child(self.photos(theme, cx));
         }
         match self.page {
-            Page::Settings | Page::Mouse => content.child(self.settings(theme, cx)),
+            Page::Settings => content.child(self.settings(theme, cx)),
             _ => content.child(self.results(theme, cx)),
         }
     }
@@ -1697,27 +1697,6 @@ impl Workspace {
             .border_1()
             .border_color(theme.border)
             .rounded_lg();
-        if self.page == Page::Mouse {
-            let mouse = &self.preferences.mouse;
-            return surface.child(Label::new("滚动方向").font_weight(FontWeight::SEMIBOLD))
-                .children([("enabled", "启用鼠标工具", mouse.enabled), ("horizontal", "反转横向", mouse.reverse_horizontal),
-                    ("vertical", "反转纵向", mouse.reverse_vertical), ("smooth-x", "平滑横向", mouse.smooth_horizontal),
-                    ("smooth-y", "平滑纵向", mouse.smooth_vertical)].map(|(id, name, on)| {
-                        Checkbox::new(id).label(name).checked(on).on_click(cx.listener(move |this, on, _, cx| {
-                            let mouse = &mut this.preferences.mouse;
-                            match id {
-                                "enabled" => mouse.enabled = *on, "horizontal" => mouse.reverse_horizontal = *on,
-                                "vertical" => mouse.reverse_vertical = *on, "smooth-x" => mouse.smooth_horizontal = *on,
-                                "smooth-y" => mouse.smooth_vertical = *on, _ => (),
-                            }
-                            this.save(cx);
-                        }))
-                    }))
-                .child(Button::new("mouse-permissions").label("打开辅助功能授权").on_click(|_, _, _| {
-                    let _ = std::process::Command::new("/usr/bin/open")
-                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
-                }));
-        }
         let preferences = &self.preferences;
         surface
             .child(Label::new("菜单栏指标").font_weight(FontWeight::SEMIBOLD))

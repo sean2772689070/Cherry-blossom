@@ -12,15 +12,16 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem",
-    "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton",
-    "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "block2",
+    "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton",
+    "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-core-graphics",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSError", "NSFileManager",
-    "NSNotification", "NSSet", "NSProcessInfo", "NSString", "NSTimer", "NSURL", "NSValue", "block2",
+    "NSNotification", "NSRunLoop", "NSThread", "NSSet", "NSProcessInfo", "NSString", "NSTimer", "NSURL", "NSValue", "block2",
 ] }
 block2 = "0.6"
 objc2-finder-sync = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", features = ["CGEvent"] }
 plist = "1"
 rusqlite = { version = "0.44", features = ["backup"] }
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +34,7 @@ walkdir = "2"
 blake3 = "1"
 sha2 = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+hidapi = { version = "2.6.6", default-features = false }
 
 [profile.release]
 strip = "debuginfo"

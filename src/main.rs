@@ -67,8 +67,41 @@ fn run() -> Result<()> {
             );
             return Ok(());
         }
+        Some("--mouse-permission") => {
+            anyhow::ensure!(!preview, "预览模式下不请求系统授权");
+            println!("ACCESSIBILITY={}", platform::mouse::prompt_accessibility());
+            return Ok(());
+        }
+        Some("--mouse-hid-permission") => {
+            anyhow::ensure!(!preview, "预览模式下不请求系统授权");
+            println!("INPUT_MONITORING={}", platform::mouse::prompt_hid());
+            return Ok(());
+        }
+        Some("--mouse-windows") => {
+            anyhow::ensure!(!preview, "请在本机应用中设置滚轮");
+            let mut preferences = store.preferences();
+            preferences.mouse.windows_preset();
+            return store.save_preferences(&preferences);
+        }
+        Some("--mouse-status") => {
+            let status = platform::mouse::read_runtime(&store);
+            println!("{}", serde_json::to_string(&status)?);
+            return Ok(());
+        }
         Some("--fan-status") => {
             println!("{}", platform::hardware::status()?);
+            return Ok(());
+        }
+        Some("--fan-automatic" | "--fan-curve") => {
+            use platform::hardware::FanRequest;
+            anyhow::ensure!(!preview, "预览模式下不修改风扇控制");
+            let request = if flags[0] == "--fan-automatic" {
+                FanRequest::Automatic
+            } else {
+                let (start, end) = platform::hardware::curve_settings(&store);
+                FanRequest::Curve { start, end }
+            };
+            println!("{}", platform::hardware::request(request, &store)?);
             return Ok(());
         }
         Some("--register-fan") => {

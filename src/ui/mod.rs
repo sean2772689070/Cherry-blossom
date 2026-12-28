@@ -1,4 +1,6 @@
 mod monitor;
+mod mouse;
+mod quick;
 mod work;
 
 use std::time::Duration;
@@ -121,28 +123,20 @@ actions!(
 
 pub fn run(store: Store, flags: Vec<String>) {
     let quick = flags.first().is_some_and(|argument| argument == "--panel");
-    let page = if flags
-        .first()
-        .is_some_and(|argument| matches!(argument.as_str(), "--finder" | "--finder-action"))
-    {
-        Page::Finder
-    } else if flags
-        .first()
-        .is_some_and(|argument| argument == "--settings")
-    {
-        Page::Settings
-    } else if flags
-        .first()
-        .is_some_and(|argument| matches!(argument.as_str(), "--archives" | "--compress-finder"))
-    {
-        Page::Archives
-    } else {
-        Page::Overview
+    let page = match flags.first().map(String::as_str) {
+        Some("--finder" | "--finder-action") => Page::Finder,
+        Some("--settings") => Page::Settings,
+        Some("--archives" | "--compress-finder") => Page::Archives,
+        Some("--hardware") => Page::Hardware,
+        Some("--mouse") => Page::Mouse,
+        Some("--fans") => Page::Fans,
+        Some("--development") => Page::Development,
+        Some("--cleanup") => Page::Cleanup,
+        _ => Page::Overview,
     };
-    let anchor = flags
-        .get(1)
-        .and_then(|x| x.parse::<f64>().ok())
-        .zip(flags.get(2).and_then(|y| y.parse::<f64>().ok()));
+    let anchor = quick
+        .then(|| crate::platform::system::PanelAnchor::from_arguments(&flags))
+        .flatten();
     let navigation = match flags.first().map(String::as_str) {
         Some("--archives") => work::Navigation::Archive(flags.get(1).map(std::path::PathBuf::from)),
         Some("--finder") => work::Navigation::Finder(
@@ -201,18 +195,13 @@ pub fn run(store: Store, flags: Vec<String>) {
             MenuItem::action("退出", Quit),
         ])]);
         let size = if quick {
-            size(px(420.), px(552.))
+            size(px(400.), px(540.))
         } else {
             size(px(1180.), px(780.))
         };
-        let (bounds, display_id) = if let (true, Some(anchor)) = (quick, anchor) {
-            crate::platform::system::panel_bounds(anchor, size, cx)
-        } else {
-            (Bounds::centered(None, size, cx), None)
-        };
         let options = WindowOptions {
-            display_id,
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
+            show: !quick,
             window_min_size: (!quick).then(|| gpui_kit::size(px(850.), px(580.))),
             kind: if quick {
                 WindowKind::Floating
@@ -228,14 +217,21 @@ pub fn run(store: Store, flags: Vec<String>) {
             ..Default::default()
         };
         let task = open_window(options, cx, move |window, cx| {
-            cx.new(|cx| Shell::new(store, page, quick, navigation, window, cx))
+            let view: AnyView = if quick {
+                cx.new(|cx| quick::QuickPanel::new(store, window, cx))
+                    .into()
+            } else {
+                cx.new(|cx| Shell::new(store, page, navigation, window, cx))
+                    .into()
+            };
+            cx.new(|_| WindowScene(view))
         });
         cx.spawn(async move |cx| match task.await {
             Ok((handle, _)) if quick => {
                 cx.update(|cx| {
                     cx.activate(true);
                     let _ = handle.update(cx, |_, window, _| {
-                        crate::platform::system::present_panel(window)
+                        crate::platform::system::present_panel(window, anchor)
                     });
                 });
             }
@@ -250,11 +246,20 @@ pub fn run(store: Store, flags: Vec<String>) {
     });
 }
 
+struct WindowScene(AnyView);
+
+impl Render for WindowScene {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.0.clone()
+    }
+}
+
 struct Shell {
     focus: FocusHandle,
     page: Page,
-    quick: bool,
     monitor: Entity<Monitor>,
+    mouse: Option<Entity<mouse::MousePage>>,
+    store: Store,
     workspace: Entity<Workspace>,
 }
 
@@ -262,20 +267,22 @@ impl Shell {
     fn new(
         store: Store,
         page: Page,
-        quick: bool,
         navigation: work::Navigation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let monitor = cx.new(|cx| Monitor::new(page, quick, window, cx));
+        let monitor = cx.new(|cx| Monitor::new(page, window, cx));
+        let mouse = (page == Page::Mouse)
+            .then(|| cx.new(|cx| mouse::MousePage::new(store.clone(), window, cx)));
+        let shell_store = store.clone();
         let workspace = cx.new(|cx| Workspace::new(store.clone(), page, navigation, window, cx));
         cx.observe_window_appearance(window, |_, window, cx| {
             Theme::sync_system_appearance(Some(window), cx)
         })
         .detach();
-        if !quick && !store.preview {
+        if !store.preview {
             let workspace_for_migration = workspace.downgrade();
             cx.spawn_in(window, async move |_, cx| {
                 let migration = cx
@@ -293,8 +300,9 @@ impl Shell {
         Self {
             focus,
             page,
-            quick,
             monitor,
+            mouse,
+            store: shell_store,
             workspace,
         }
     }
@@ -304,6 +312,8 @@ impl Shell {
             return;
         }
         self.page = page;
+        self.mouse = (page == Page::Mouse)
+            .then(|| cx.new(|cx| mouse::MousePage::new(self.store.clone(), window, cx)));
         self.monitor
             .update(cx, |monitor, cx| monitor.navigate(page, window, cx));
         self.workspace
@@ -324,15 +334,6 @@ impl Render for Shell {
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(|_: &Close, window, _| window.remove_window());
-        if self.quick {
-            return view
-                .on_key_down(|event, window, _| {
-                    if event.keystroke.key == "escape" {
-                        window.remove_window();
-                    }
-                })
-                .child(self.monitor.clone());
-        }
         view = view
             .on_action(cx.listener(|this, _: &GoOverview, window, cx| {
                 this.navigate(Page::Overview, window, cx)
@@ -379,7 +380,13 @@ impl Render for Shell {
                 .when_else(
                     self.page.monitors() && self.page != Page::Fans,
                     |content| content.child(self.monitor.clone()),
-                    |content| content.child(self.workspace.clone()),
+                    |content| {
+                        if let Some(mouse) = &self.mouse {
+                            content.child(mouse.clone())
+                        } else {
+                            content.child(self.workspace.clone())
+                        }
+                    },
                 ),
         )
     }

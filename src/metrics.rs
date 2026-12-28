@@ -13,7 +13,7 @@ const METER_PERIOD: Duration = Duration::from_secs(1);
 const RANKING_PERIOD: Duration = Duration::from_secs(4);
 const DEVICE_PERIOD: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 pub struct Reading {
     pub cpu: Option<f64>,
     pub memory: Option<f64>,
@@ -22,18 +22,19 @@ pub struct Reading {
     pub gpu: Option<f64>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct Snapshot {
     pub history: VecDeque<Reading>,
     pub memory_used: u64,
     pub memory_total: u64,
+    pub memory_details: Option<MemoryDetails>,
     pub cores: Vec<f32>,
     pub volumes: Vec<Volume>,
     pub processes: Vec<ProcessGroup>,
     pub hardware: Hardware,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct Volume {
     pub name: String,
     pub mount: PathBuf,
@@ -41,12 +42,79 @@ pub struct Volume {
     pub capacity: u64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct ProcessGroup {
     pub name: String,
+    pub path: PathBuf,
     pub count: usize,
     pub cpu: f32,
     pub memory: u64,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+pub struct MemoryDetails {
+    pub app: u64,
+    pub wired: u64,
+    pub compressed: u64,
+    pub cached: u64,
+    pub pressure: Option<i32>,
+}
+
+impl MemoryDetails {
+    pub fn pressure_text(self) -> &'static str {
+        match self.pressure {
+            Some(pressure) if pressure >= 4 => "较高",
+            Some(pressure) if pressure >= 2 => "升高",
+            Some(_) => "正常",
+            None => "不可用",
+        }
+    }
+}
+
+pub fn memory_pressure() -> Option<i32> {
+    let mut pressure: i32 = 0;
+    let mut size = size_of::<i32>();
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            std::ptr::from_mut(&mut pressure).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size == size_of::<i32>()).then_some(pressure)
+}
+
+fn memory_details() -> Option<MemoryDetails> {
+    let mut vm = std::mem::MaybeUninit::<libc::vm_statistics64_data_t>::zeroed();
+    let mut slots = libc::HOST_VM_INFO64_COUNT;
+    // The Mach port and the caller-owned statistics buffer both live through this call.
+    #[allow(deprecated)]
+    let status = unsafe {
+        let host = libc::mach_host_self();
+        let status = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            vm.as_mut_ptr().cast(),
+            &mut slots,
+        );
+        crate::platform::system::mach_port_deallocate(libc::mach_task_self(), host);
+        status
+    };
+    if status != libc::KERN_SUCCESS || slots < libc::HOST_VM_INFO64_COUNT {
+        return None;
+    }
+    let vm = unsafe { vm.assume_init() };
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let bytes = |pages| u64::from(pages) * page;
+    Some(MemoryDetails {
+        app: bytes(vm.internal_page_count.saturating_sub(vm.purgeable_count)),
+        wired: bytes(vm.wire_count),
+        compressed: bytes(vm.compressor_page_count),
+        cached: bytes(vm.external_page_count.saturating_add(vm.purgeable_count)),
+        pressure: memory_pressure(),
+    })
 }
 
 pub struct Collector {
@@ -105,6 +173,7 @@ impl Collector {
 
         self.snapshot.memory_used = self.system.used_memory();
         self.snapshot.memory_total = self.system.total_memory();
+        self.snapshot.memory_details = memory_details();
         self.snapshot.cores = self.system.cpus().iter().map(sysinfo::Cpu::usage).collect();
 
         if include_processes
@@ -183,6 +252,7 @@ fn application_ranking(system: &System) -> Vec<ProcessGroup> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
+            path: app.to_owned(),
             ..ProcessGroup::default()
         });
         group.cpu += process.cpu_usage();
