@@ -684,6 +684,7 @@ struct StatusParts {
     updates: usize,
     separator: &'static str,
     show_labels: bool,
+    compact: bool,
     preferred_width: f64,
     paused: bool,
 }
@@ -805,7 +806,7 @@ fn status_title(
             title.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
                 &attachment,
             ));
-            append(" ");
+            append(if parts.compact { "\u{2009}" } else { " " });
         }
         if symbol.is_none() {
             append(metric.abbreviation());
@@ -814,7 +815,11 @@ fn status_title(
             append(metric.overview_group().abbreviation());
             append(" ");
         }
-        append(&reading.value);
+        if parts.compact {
+            append(&reading.value.replace(' ', ""));
+        } else {
+            append(&reading.value);
+        }
     }
     match overflow {
         Overflow::None => {}
@@ -1004,8 +1009,14 @@ fn status_parts(
     StatusParts {
         metrics: parts,
         updates,
-        show_labels: preferences.show_labels,
-        separator: if preferences.separators { " · " } else { "  " },
+        show_labels: preferences.show_labels && !preferences.compact_menu_bar,
+        compact: preferences.compact_menu_bar,
+        separator: match (preferences.compact_menu_bar, preferences.separators) {
+            (true, true) => "\u{2009}·\u{2009}",
+            (true, false) => " ",
+            (false, true) => " · ",
+            (false, false) => "  ",
+        },
         preferred_width: preferences.maximum_width.clamp(120., 800.),
         paused,
     }
@@ -1030,6 +1041,7 @@ mod tests {
             updates: 7,
             separator: " · ",
             show_labels: true,
+            compact: false,
             preferred_width: 250.,
             paused: false,
         }

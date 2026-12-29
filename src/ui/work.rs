@@ -1716,9 +1716,19 @@ impl Workspace {
                     ),
             )
             .child(
+                Checkbox::new("menu-compact")
+                    .label("菜单栏紧凑模式")
+                    .checked(preferences.compact_menu_bar)
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        this.preferences.compact_menu_bar = *checked;
+                        this.save(cx);
+                    })),
+            )
+            .child(
                 Checkbox::new("menu-labels")
                     .label("显示指标名称")
                     .checked(preferences.show_labels)
+                    .disabled(preferences.compact_menu_bar)
                     .on_click(cx.listener(|this, checked, _, cx| {
                         this.preferences.show_labels = *checked;
                         this.save(cx);
