@@ -118,11 +118,11 @@ impl Snapshot {
             })
     }
 
-    pub fn network_peak(&self) -> f64 {
-        self.history.iter().fold(1024_f64, |peak, point| {
-            peak.max(point.receive.unwrap_or_default())
-                .max(point.transmit.unwrap_or_default())
-        })
+    pub fn menu_disk(&self, path: &Path) -> Option<&Volume> {
+        self.volumes
+            .iter()
+            .find(|volume| volume.mount == path)
+            .or_else(|| self.system_volume())
     }
 }
 

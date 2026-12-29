@@ -18,38 +18,45 @@ pub struct Store {
     pub preview: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Metric {
     Cpu,
     Memory,
     Network,
     Disk,
+    #[serde(rename = "diskio")]
+    DiskIo,
     Gpu,
     Temperature,
     Fan,
 }
 
 impl Metric {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Cpu,
         Self::Memory,
         Self::Network,
         Self::Disk,
+        Self::DiskIo,
         Self::Gpu,
         Self::Temperature,
         Self::Fan,
     ];
 
+    pub const RECOMMENDED: [Self; 5] =
+        [Self::Cpu, Self::Gpu, Self::Memory, Self::Network, Self::Fan];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Cpu => "处理器",
             Self::Memory => "内存",
-            Self::Network => "网络",
-            Self::Disk => "磁盘",
+            Self::Network => "网速",
+            Self::Disk => "磁盘容量",
+            Self::DiskIo => "磁盘读写",
             Self::Gpu => "图形处理器",
             Self::Temperature => "温度",
-            Self::Fan => "风扇",
+            Self::Fan => "风扇转速",
         }
     }
 
@@ -59,6 +66,7 @@ impl Metric {
             Self::Memory => "MEM",
             Self::Network => "NET",
             Self::Disk => "SSD",
+            Self::DiskIo => "I/O",
             Self::Gpu => "GPU",
             Self::Temperature => "TEMP",
             Self::Fan => "RPM",
@@ -81,12 +89,12 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            metrics: vec![Metric::Cpu, Metric::Memory, Metric::Network],
+            metrics: Metric::RECOMMENDED.to_vec(),
             interval: 2.0,
             disk_path: "/System/Volumes/Data".into(),
             show_labels: true,
             separators: true,
-            maximum_width: 320.,
+            maximum_width: 240.,
             mouse: Mouse::default(),
         }
     }
@@ -138,7 +146,14 @@ impl Store {
     }
 
     pub fn preferences(&self) -> Preferences {
-        read_json(&self.data.join("preferences.json")).unwrap_or_default()
+        let mut preferences: Preferences =
+            read_json(&self.data.join("preferences.json")).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        preferences.metrics.retain(|metric| seen.insert(*metric));
+        if preferences.metrics.is_empty() {
+            preferences.metrics.push(Metric::Cpu);
+        }
+        preferences
     }
 
     pub fn save_preferences(&self, preferences: &Preferences) -> Result<()> {

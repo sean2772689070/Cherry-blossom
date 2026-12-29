@@ -193,7 +193,7 @@ pub fn run(store: Store, flags: Vec<String>) {
             MenuItem::action("退出", Quit),
         ])]);
         let size = if quick {
-            size(px(400.), px(540.))
+            size(px(410.), px(592.))
         } else {
             size(px(1180.), px(780.))
         };

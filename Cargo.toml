@@ -11,7 +11,7 @@ gpui-kit = { version = "=1.2.0", default-features = false, features = ["gpui-pre
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem",
+    "NSApplication", "NSButton", "NSControl", "NSEvent", "NSFont", "NSImage", "NSMenu", "NSMenuItem",
     "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton",
     "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "block2", "objc2-core-graphics",
 ] }

@@ -16,7 +16,8 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSLineBreakMode, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem,
+    NSFont, NSLineBreakMode, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusBarButton,
+    NSStatusItem, NSWorkspace,
 };
 use objc2_foundation::{NSString, NSTimer};
 
@@ -221,7 +222,7 @@ define_class!(
             }
             if let Ok(text) = state.inbox.try_recv()
                 && let Some(button) = state.item.button(self.mtm()) {
-                update_button(&state.item, &button, &text);
+                update_button(&state.item, &button, &text, self.mtm());
                 if let Some(item) = state.updates.borrow().as_ref() {
                     let title = if text.updates == 0 { "开发环境与版本更新".into() } else {
                         format!("开发环境与版本更新（{}）", text.updates)
@@ -339,7 +340,7 @@ impl Agent {
         button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
         button.setUsesSingleLineMode(true);
         button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        button.setTitle(&NSString::from_str("Cherry"));
+        button.setTitle(&NSString::from_str("⋯"));
         self.add_menu("打开系统概览", sel!(showOverview:));
         self.add_menu("监控设置", sel!(showPreferences:));
         if !state.store.preview {
@@ -664,76 +665,172 @@ fn local_login_item(enable: bool) -> Result<String> {
     Ok("已启用本机登录时运行".into())
 }
 
+const FONT_SIZES: [f64; 5] = [12., 11.5, 11., 10.5, 10.];
+const MIN_FONT: f64 = 10.;
+
 struct StatusParts {
     metrics: Vec<String>,
     updates: usize,
     separator: &'static str,
-    maximum_width: f64,
+    preferred_width: f64,
     paused: bool,
+}
+
+struct StatusLayout {
+    title: String,
+    width: f64,
+    font: f64,
+    hidden: usize,
 }
 
 fn choose_status(
     parts: &StatusParts,
-    budget: f64,
-    mut measure: impl FnMut(&str) -> f64,
-) -> (String, f64, usize) {
-    let badge = (parts.updates > 0).then(|| format!("↑{}", parts.updates));
-    for last in (1..=parts.metrics.len()).rev() {
-        let metrics = parts.metrics[..last].join(parts.separator);
-        let width = measure(&metrics);
-        if width > budget {
-            continue;
+    available: f64,
+    mut measure: impl FnMut(&str, f64) -> f64,
+) -> StatusLayout {
+    let render = |title, width, font, hidden| StatusLayout {
+        title,
+        width,
+        font,
+        hidden,
+    };
+    let prefix = if parts.paused { "⏸ " } else { "" };
+    let full = format!("{prefix}{}", parts.metrics.join(parts.separator));
+    let preferred = parts.preferred_width.min(available);
+    for font in FONT_SIZES {
+        let width = measure(&full, font);
+        if width <= preferred || (font == MIN_FONT && width <= available) {
+            return render(full, width, font, 0);
         }
-        if let Some(badge) = &badge {
-            let title = format!("{metrics}{}{badge}", parts.separator);
-            let measured = measure(&title);
-            if measured <= budget {
-                return (title, measured, parts.metrics.len() - last);
+    }
+    for shown in (1..parts.metrics.len()).rev() {
+        let hidden = parts.metrics.len() - shown;
+        let metrics = parts.metrics[..shown].join(parts.separator);
+        for title in [
+            format!("{prefix}{metrics}{}+{hidden}", parts.separator),
+            format!("{prefix}{metrics}"),
+        ] {
+            let width = measure(&title, MIN_FONT);
+            if width <= available {
+                return render(title, width, MIN_FONT, hidden);
             }
         }
-        return (metrics, width, parts.metrics.len() - last);
     }
-    let title = parts
-        .metrics
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "Cherry".into());
-    let width = measure(&title).min(budget);
-    (title, width, parts.metrics.len().saturating_sub(1))
+    let title = format!("{prefix}⋯");
+    let width = measure(&title, MIN_FONT);
+    render(title, width, MIN_FONT, parts.metrics.len())
 }
 
-fn update_button(item: &NSStatusItem, button: &NSStatusBarButton, parts: &StatusParts) {
-    let screen_width = button
-        .window()
+// Accessibility coordinates use the top edge of the primary display as the vertical origin.
+fn status_space(button: &NSStatusBarButton, marker: MainThreadMarker) -> f64 {
+    let window = button.window();
+    let screen = window
+        .as_ref()
         .and_then(|window| window.screen())
-        .map_or(1440., |screen| screen.visibleFrame().size.width);
-    let budget = parts.maximum_width.min(screen_width * 0.35).max(44.);
-    let (title, width, hidden) = choose_status(parts, budget, |text| {
-        button.setTitle(&NSString::from_str(text));
-        (button.intrinsicContentSize().width + 3.).ceil()
-    });
-    let was_paused = parts.paused;
-    let title = if was_paused {
-        let title_with_pause = format!("⏸ {title}");
-        button.setTitle(&NSString::from_str(&title_with_pause));
-        if button.intrinsicContentSize().width + 3. <= budget {
-            title_with_pause
-        } else {
-            title
+        .or_else(|| NSScreen::mainScreen(marker));
+    let Some(screen) = screen else { return 320. };
+    let frame = screen.frame();
+    let notch = screen.auxiliaryTopRightArea();
+    let right = window
+        .as_ref()
+        .map(|window| window.convertRectToScreen(button.convertRect_toView(button.bounds(), None)))
+        .filter(|rect| {
+            rect.size.width > 0.
+                && rect.origin.x >= frame.origin.x
+                && rect.origin.x + rect.size.width <= frame.origin.x + frame.size.width + 1.
+        })
+        .map(|rect| rect.origin.x + rect.size.width);
+    let Some(right) = right else {
+        return 36.;
+    };
+    let mut left = if notch.size.width > 0. {
+        notch.origin.x
+    } else {
+        frame.origin.x + frame.size.width * 0.24
+    };
+    if let Some(primary) = NSScreen::screens(marker).firstObject() {
+        let top = primary.frame().origin.y + primary.frame().size.height
+            - frame.origin.y
+            - frame.size.height;
+        if let Some(menu_right) = foreground_menu_right(top) {
+            left = left.max(menu_right);
         }
-    } else {
-        title
-    };
-    let width = if was_paused && title.starts_with("⏸ ") {
-        (button.intrinsicContentSize().width + 3.)
-            .ceil()
-            .min(budget)
-    } else {
-        width
-    };
-    button.setTitle(&NSString::from_str(&title));
-    if (width - item.length()).abs() > 0.5 {
-        item.setLength(width);
+    }
+    (right - left - 10.).max(36.)
+}
+
+fn foreground_menu_right(top: f64) -> Option<f64> {
+    use objc2_foundation::{NSArray, NSPoint, NSSize, NSString};
+    use std::ffi::c_void;
+    type Ax = *const c_void;
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> Ax;
+        fn AXUIElementCopyAttributeValue(element: Ax, key: *const NSString, result: *mut Ax)
+        -> i32;
+        fn AXUIElementSetMessagingTimeout(element: Ax, timeout: f32) -> i32;
+        fn CFRelease(object: *mut c_void);
+        fn AXValueGetValue(value: Ax, kind: u32, result: *mut c_void) -> bool;
+    }
+    struct Owned(Ax);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0.cast_mut()) };
+        }
+    }
+    fn value(element: Ax, key: &str) -> Option<Owned> {
+        let mut result = std::ptr::null();
+        let key = NSString::from_str(key);
+        let status = unsafe { AXUIElementCopyAttributeValue(element, &*key, &mut result) };
+        (status == 0 && !result.is_null()).then(|| Owned(result))
+    }
+    let pid = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()?
+        .processIdentifier();
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return None;
+    }
+    let app = Owned(app);
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.08) };
+    let menu = value(app.0, "AXMenuBar")?;
+    let children = value(menu.0, "AXChildren")?;
+    // A successful AXChildren reply is a retained CFArray of AXUIElements.
+    // CFArray's Objective-C bridge keeps the children alive until this scope ends.
+    let children_ref = unsafe { &*children.0.cast::<NSArray<AnyObject>>() };
+    (0..children_ref.count()).rev().find_map(|index| {
+        let item = children_ref.objectAtIndex(index);
+        let item = std::ptr::from_ref(&*item).cast();
+        let position = value(item, "AXPosition")?;
+        let size = value(item, "AXSize")?;
+        let (mut origin, mut extent) = (NSPoint::ZERO, NSSize::ZERO);
+        let valid = unsafe {
+            AXValueGetValue(position.0, 1, std::ptr::from_mut(&mut origin).cast())
+                && AXValueGetValue(size.0, 2, std::ptr::from_mut(&mut extent).cast())
+        };
+        (valid && (origin.y - top).abs() < 4. && extent.width > 0.)
+            .then_some(origin.x + extent.width)
+    })
+}
+
+fn update_button(
+    item: &NSStatusItem,
+    button: &NSStatusBarButton,
+    parts: &StatusParts,
+    marker: MainThreadMarker,
+) {
+    let budget = status_space(button, marker);
+    let layout = choose_status(parts, budget, |text, size| {
+        let font = NSFont::monospacedDigitSystemFontOfSize_weight(size, 0.);
+        button.setFont(Some(&font));
+        button.setTitle(&NSString::from_str(text));
+        (button.intrinsicContentSize().width + 4.).ceil()
+    });
+    let font = NSFont::monospacedDigitSystemFontOfSize_weight(layout.font, 0.);
+    button.setFont(Some(&font));
+    button.setTitle(&NSString::from_str(&layout.title));
+    if (layout.width - item.length()).abs() > 0.5 {
+        item.setLength(layout.width);
     }
     let full = parts.metrics.join(" · ");
     let paused = if parts.paused {
@@ -741,19 +838,12 @@ fn update_button(item: &NSStatusItem, button: &NSStatusBarButton, parts: &Status
     } else {
         ""
     };
-    let more = if hidden > 0 {
-        format!(" · 另有 {hidden} 项因菜单栏宽度隐藏")
+    let more = if layout.hidden > 0 {
+        format!(" · 另有 {} 项，打开快速面板查看", layout.hidden)
     } else {
         String::new()
     };
-    let updates = if parts.updates > 0 {
-        format!(" · {} 项开发环境更新", parts.updates)
-    } else {
-        String::new()
-    };
-    button.setToolTip(Some(&NSString::from_str(&format!(
-        "{paused}{full}{more}{updates}"
-    ))));
+    button.setToolTip(Some(&NSString::from_str(&format!("{paused}{full}{more}"))));
 }
 
 fn status_parts(
@@ -775,44 +865,39 @@ fn status_parts(
                     metrics::transfer(sample.receive),
                     metrics::transfer(sample.transmit)
                 ),
-                Metric::Disk => {
-                    let disk = snapshot
-                        .volumes
-                        .iter()
-                        .find(|disk| disk.mount == preferences.disk_path)
-                        .or_else(|| {
-                            snapshot
-                                .volumes
-                                .iter()
-                                .find(|disk| disk.mount == std::path::Path::new("/"))
-                        });
-                    metrics::percentage(disk.and_then(|disk| {
-                        metrics::ratio(disk.capacity.saturating_sub(disk.available), disk.capacity)
-                    }))
-                }
+                Metric::Disk => metrics::percentage(
+                    snapshot
+                        .menu_disk(&preferences.disk_path)
+                        .and_then(|disk| disk.used_ratio()),
+                ),
+                Metric::DiskIo => format!(
+                    "读{} 写{}",
+                    metrics::transfer(sample.disk_read),
+                    metrics::transfer(sample.disk_write)
+                ),
                 Metric::Gpu => metrics::percentage(sample.gpu),
                 Metric::Temperature => snapshot
                     .hardware
                     .temperature
-                    .map_or_else(|| "—".into(), |value| format!("{value:.0}°")),
+                    .map_or_else(|| "—".into(), |value| format!("{value:.0}°C")),
                 Metric::Fan => snapshot
                     .hardware
                     .fans
                     .first()
-                    .map_or_else(|| "—".into(), |value| format!("{value:.0}")),
+                    .map_or_else(|| "— RPM".into(), |value| format!("{value:.0} RPM")),
             };
-            if preferences.show_labels {
+            if preferences.show_labels && *metric != Metric::Fan {
                 format!("{} {value}", metric.abbreviation())
             } else {
                 value
             }
         })
-        .collect::<Vec<_>>();
+        .collect();
     StatusParts {
         metrics: parts,
         updates,
         separator: if preferences.separators { " · " } else { "  " },
-        maximum_width: preferences.maximum_width.clamp(120., 800.),
+        preferred_width: preferences.maximum_width.clamp(120., 800.),
         paused,
     }
 }
@@ -821,24 +906,40 @@ fn status_parts(
 mod tests {
     use super::*;
 
-    #[test]
-    fn fits_whole_metrics_and_drops_badge_before_primary_values() {
-        let parts = StatusParts {
-            metrics: ["CPU 12%", "MEM 62%", "NET ↓ 11 KB/s ↑ 9 KB/s"]
+    fn parts() -> StatusParts {
+        StatusParts {
+            metrics: ["CPU 12%", "MEM 62%", "NET ↓11 KB/s ↑9 KB/s"]
                 .map(str::to_owned)
                 .into(),
             updates: 7,
             separator: " · ",
-            maximum_width: 320.,
+            preferred_width: 250.,
             paused: false,
-        };
-        let measure = |text: &str| text.chars().count() as f64;
-        let (title, width, hidden) = choose_status(&parts, 20., measure);
-        assert_eq!(title, "CPU 12% · MEM 62%");
-        assert_eq!(hidden, 1);
-        assert!(width <= 20.);
-        let (title, _, hidden) = choose_status(&parts, 100., measure);
-        assert!(title.ends_with(" · ↑7"));
-        assert_eq!(hidden, 0);
+        }
+    }
+
+    #[test]
+    fn shrinks_to_the_minimum_then_grows_to_fit_all_metrics() {
+        let measure = |text: &str, size| text.chars().count() as f64 * size;
+        let layout = choose_status(&parts(), 600., measure);
+        assert_eq!(layout.font, MIN_FONT);
+        assert_eq!(layout.hidden, 0);
+        assert!(layout.width > parts().preferred_width);
+        let mut wide = parts();
+        wide.preferred_width = 700.;
+        assert_eq!(choose_status(&wide, 700., measure).font, 12.);
+    }
+
+    #[test]
+    fn constrained_menu_keeps_complete_priority_metrics() {
+        let measure = |text: &str, size| text.chars().count() as f64 * size;
+        let layout = choose_status(&parts(), 205., measure);
+        assert_eq!(layout.font, MIN_FONT);
+        assert_eq!(layout.title, "CPU 12% · MEM 62%");
+        assert_eq!(layout.hidden, 1);
+        assert!(layout.width <= 205.);
+        let layout = choose_status(&parts(), 36., measure);
+        assert_eq!(layout.title, "⋯");
+        assert_eq!(layout.hidden, 3);
     }
 }

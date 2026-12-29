@@ -9,7 +9,7 @@ use std::{
 
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
-    ActiveTheme, Sizable, Theme, WindowExt,
+    ActiveTheme, Icon, Sizable, Theme, WindowExt,
     button::{Button, ButtonVariant, ButtonVariants},
     label::Label,
 };
@@ -19,19 +19,18 @@ use gpui_kit::*;
 use crate::{
     metrics::{self, Collector, Reading, Snapshot},
     platform::{agent, hardware, monitor_link, system},
-    store::Store,
+    store::{Metric, Store},
 };
 
 use super::{
     Close, REFRESH_INTERVAL,
-    monitor::{MonitorColors, TrendRange, chart, meter, peak, swap_label, trend},
+    monitor::{MonitorColors, TrendRange, meter, peak, swap_label, trend},
     note,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
-    Memory,
     Tools,
 }
 
@@ -39,7 +38,6 @@ impl Tab {
     fn title(self) -> &'static str {
         match self {
             Self::Overview => "概览",
-            Self::Memory => "内存",
             Self::Tools => "工具",
         }
     }
@@ -56,6 +54,7 @@ pub struct QuickPanel {
     store: Store,
     focus: FocusHandle,
     tab: Tab,
+    expanded: Option<Metric>,
     snapshot: Snapshot,
     paused: bool,
     pinned: bool,
@@ -136,6 +135,7 @@ impl QuickPanel {
             store,
             focus,
             tab: Tab::Overview,
+            expanded: None,
             snapshot: Snapshot::default(),
             paused: false,
             pinned: false,
@@ -293,186 +293,215 @@ impl QuickPanel {
     }
 
     fn overview(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
-        let sample = self.snapshot.history.back().copied().unwrap_or_default();
-        let ram = metrics::percentage(sample.memory);
+        use assets::IconName::*;
+        let snapshot = &self.snapshot;
+        let sample = snapshot.history.back().copied().unwrap_or_default();
         let colors = MonitorColors::new(theme);
-        let disk = self.snapshot.system_volume();
-        let free = disk
-            .map(|volume| metrics::capacity(volume.available))
-            .unwrap_or_else(|| "—".into());
-        let network_peak = self.snapshot.network_peak();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
+        let preferences = self.store.preferences();
+        let disk = snapshot.menu_disk(&preferences.disk_path);
+        let disk_ratio = disk.and_then(|volume| volume.used_ratio());
+        let ram_capacity = if snapshot.memory_total == 0 {
+            "—".into()
+        } else {
+            format!(
+                "{} / {}",
+                metrics::capacity(snapshot.memory_used),
+                metrics::capacity(snapshot.memory_total)
+            )
+        };
+        let network = format!(
+            "↓ {}   ↑ {}",
+            metrics::transfer(sample.receive),
+            metrics::transfer(sample.transmit)
+        );
+        let io = format!(
+            "读 {}   写 {}",
+            metrics::transfer(sample.disk_read),
+            metrics::transfer(sample.disk_write)
+        );
+        let rpm_value = rpm(snapshot);
+        let sensor = temperature(snapshot);
+        let rows = [
+            (
+                Metric::Cpu,
+                Cpu,
+                "CPU 使用率",
+                sensor.clone(),
+                metrics::percentage(sample.cpu),
+                colors.cpu,
+                sample.cpu,
+            ),
+            (
+                Metric::Gpu,
+                Gpu,
+                "GPU 使用率",
+                "图形处理器".into(),
+                metrics::percentage(sample.gpu),
+                colors.gpu,
+                sample.gpu,
+            ),
+            (
+                Metric::Memory,
+                MemoryStick,
+                "内存占用",
+                ram_capacity,
+                metrics::percentage(sample.memory),
+                colors.memory,
+                sample.memory,
+            ),
+            (
+                Metric::Network,
+                Globe,
+                "网络流量",
+                network,
+                format!("{} 接口", snapshot.interfaces.len()),
+                colors.gpu,
+                None,
+            ),
+            (
+                Metric::Disk,
+                HardDrive,
+                "磁盘容量",
+                disk.map_or_else(
+                    || "—".into(),
+                    |v| format!("{} 可用", metrics::capacity(v.available)),
+                ),
+                metrics::percentage(disk_ratio),
+                colors.network,
+                disk_ratio,
+            ),
+            (
+                Metric::DiskIo,
+                Activity,
+                "磁盘读写",
+                io,
+                String::new(),
+                colors.memory,
+                None,
+            ),
+            (
+                Metric::Temperature,
+                Thermometer,
+                "CPU 温度",
+                "处理器传感器".into(),
+                sensor,
+                colors.cpu,
+                snapshot.hardware.temperature,
+            ),
+            (
+                Metric::Fan,
+                Fan,
+                "风扇转速",
+                String::new(),
+                rpm_value,
+                colors.gpu,
+                None,
+            ),
+        ];
+        let mut rows = rows;
+        rows.sort_by_key(|(metric, ..)| {
+            preferences
+                .metrics
+                .iter()
+                .position(|selected| selected == metric)
+                .unwrap_or(usize::MAX)
+        });
+        div().flex().flex_col().gap(px(5.)).children(rows.map(
+            |(metric, icon, name, subtitle, value, color, ratio)| {
+                let expanded = self.expanded == Some(metric);
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                    .id(metric.abbreviation())
+                    .rounded_lg()
+                    .bg(theme.muted.opacity(0.55))
+                    .border_1()
+                    .border_color(if expanded {
+                        color.opacity(0.35)
+                    } else {
+                        theme.border.opacity(0.45)
+                    })
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                reading(
-                                    "CPU 使用率",
-                                    metrics::percentage(sample.cpu),
-                                    colors.cpu,
-                                    theme,
+                        Button::new(SharedString::from(format!(
+                            "quick-metric-{}",
+                            metric.abbreviation()
+                        )))
+                        .accessibility_label(name)
+                        .ghost()
+                        .w_full()
+                        .h(px(48.))
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(27.))
+                                        .rounded_md()
+                                        .bg(color.opacity(0.12))
+                                        .child(Icon::new(icon).size(px(15.)).text_color(color)),
                                 )
-                                .child(div().h(px(20.)).child(
-                                    chart(
-                                        &self.snapshot,
-                                        "quick-cpu",
-                                        "处理器趋势",
-                                        |p| p.cpu,
-                                        colors.cpu,
-                                        100.,
-                                    ),
-                                )),
-                            )
-                            .child(
-                                reading(
-                                    "GPU 使用率",
-                                    metrics::percentage(sample.gpu),
-                                    colors.gpu,
-                                    theme,
-                                )
-                                .child(div().h(px(20.)).child(
-                                    chart(
-                                        &self.snapshot,
-                                        "quick-gpu",
-                                        "图形趋势",
-                                        |p| p.gpu,
-                                        colors.gpu,
-                                        100.,
-                                    ),
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                reading("内存占用", ram, colors.memory, theme)
-                                    .child(meter(sample.memory, colors.memory))
-                                    .child(note(
-                                        self.snapshot
-                                            .memory_details
-                                            .map_or("内存压力 —".into(), |stats| {
-                                                format!("压力 {}", stats.pressure_text())
-                                            }),
-                                        theme,
-                                    ))
-                                    .cursor_pointer()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.select(Tab::Memory, cx)),
-                                    ),
-                            )
-                            .child(
-                                reading("内置盘可用", free, colors.network, theme)
-                                    .child(meter(
-                                        disk.and_then(|volume| volume.used_ratio()),
-                                        colors.network,
-                                    ))
-                                    .child(note(
-                                        disk.map_or("容量 —".into(), |volume| {
-                                            format!("共 {}", metrics::capacity(volume.capacity))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_start()
+                                        .child(
+                                            Label::new(name)
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM),
+                                        )
+                                        .when(!subtitle.is_empty(), |label| {
+                                            label.child(note(subtitle, theme).text_xs().truncate())
                                         }),
-                                        theme,
-                                    ))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_page("--hardware", window, cx)
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                panel_group(theme)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                Label::new("网络流量")
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(note(
-                                format!(
-                                    "↓ {}  ↑ {}",
-                                    metrics::transfer(sample.receive),
-                                    metrics::transfer(sample.transmit)
+                                )
+                                .when(!value.is_empty(), |row| {
+                                    row.child(
+                                        Label::new(value)
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                })
+                                .when_some(ratio, |row, ratio| {
+                                    row.child(div().w(px(32.)).child(meter(Some(ratio), color)))
+                                })
+                                .child(
+                                    Icon::new(if expanded { ChevronDown } else { ChevronRight })
+                                        .size(px(13.))
+                                        .text_color(theme.muted_foreground),
                                 ),
-                                theme,
-                            )),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded = if this.expanded == Some(metric) {
+                                None
+                            } else {
+                                Some(metric)
+                            };
+                            cx.notify();
+                        })),
                     )
-                    .child(
-                        div()
-                            .id("network-graphs")
-                            .flex()
-                            .gap_2()
-                            .h(px(43.))
-                            .child(div().flex_1().min_w_0().child(chart(
-                                &self.snapshot,
-                                "quick-rx",
-                                "下载趋势",
-                                |reading: &Reading| reading.receive,
-                                colors.network,
-                                network_peak,
-                            )))
-                            .child(div().flex_1().min_w_0().child(chart(
-                                &self.snapshot,
-                                "quick-tx",
-                                "上传趋势",
-                                |reading: &Reading| reading.transmit,
-                                colors.gpu,
-                                network_peak,
-                            ))),
-                    ),
-            )
-            .child(
-                div()
+                    .when(expanded, |row| {
+                        row.child(div().px_3().pb_2().child(self.details(metric, theme, cx)))
+                    })
+            },
+        ))
+    }
+
+    fn details(&self, metric: Metric, theme: &Theme, cx: &Context<Self>) -> AnyElement {
+        let snapshot = &self.snapshot;
+        let colors = MonitorColors::new(theme);
+        match metric {
+            Metric::Memory => self.memory(theme).into_any_element(),
+            Metric::Fan => {
+                let actions = div()
                     .flex()
-                    .gap_2()
-                    .child(thermal_reading(
-                        "CPU 温度",
-                        temperature(&self.snapshot),
-                        theme,
-                    ))
-                    .child(thermal_reading("风扇转速", rpm(&self.snapshot), theme)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("fan-details")
-                            .label("风扇设置")
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_page("--fans", window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("hardware-details")
-                            .label("在主窗口查看详情")
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_page("--hardware", window, cx)
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
@@ -500,112 +529,157 @@ impl QuickPanel {
                                 this.confirm(
                                     Operation::Fan(hardware::FanRequest::Curve { start, end }),
                                     format!("启用 {start}–{end} °C 温控曲线？"),
-                                    "控制服务会在过热、读数异常或失联时恢复系统自动。",
+                                    "温控服务会在过热、读数异常或失联时恢复系统自动。",
                                     window,
                                     cx,
-                                );
+                                )
                             })),
                     )
-                    .child(
-                        Button::new("pause-samples")
-                            .label(if self.paused {
-                                "恢复采样"
-                            } else {
-                                "暂停采样"
-                            })
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| this.change_pause(cx))),
-                    ),
-            )
-            .child(
-                panel_group(theme)
+                    .child(self.detail_link("风扇设置", "--fans", cx));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().h(px(40.)).child(trend(
+                        snapshot,
+                        TrendRange::Recent,
+                        "quick-fan",
+                        "转速趋势",
+                        |p| p.fan_rpm,
+                        colors.gpu,
+                        4200.,
+                    )))
+                    .child(actions)
+                    .into_any_element()
+            }
+            Metric::Disk => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(
+                    snapshot
+                        .volumes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, disk)| {
+                            disk.mount != std::path::Path::new("/")
+                                || !snapshot.volumes.iter().any(|v| {
+                                    v.mount == std::path::Path::new("/System/Volumes/Data")
+                                })
+                        })
+                        .map(|(index, disk)| {
+                            metric_row(
+                                ("volume", index),
+                                &disk.name,
+                                format!(
+                                    "{} 可用 / {}",
+                                    metrics::capacity(disk.available),
+                                    metrics::capacity(disk.capacity)
+                                ),
+                                theme,
+                            )
+                        }),
+                )
+                .child(self.detail_link("硬件与磁盘", "--hardware", cx))
+                .into_any_element(),
+            Metric::Network | Metric::DiskIo => {
+                type Signal = fn(&Reading) -> Option<f64>;
+                let (first, second): ((&str, Signal), (&str, Signal)) = if metric == Metric::Network
+                {
+                    (("下载", |p| p.receive), ("上传", |p| p.transmit))
+                } else {
+                    (("读取", |p| p.disk_read), ("写入", |p| p.disk_write))
+                };
+                let maximum = peak(snapshot, TrendRange::Recent, &[first.1, second.1]);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .child(
                         div()
                             .flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Label::new("磁盘读写")
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(note(
-                                format!(
-                                    "读 {}  写 {}",
-                                    metrics::transfer(sample.disk_read),
-                                    metrics::transfer(sample.disk_write)
-                                ),
-                                theme,
-                            )),
-                    )
-                    .child(
-                        div().flex().gap_2().h(px(23.)).children(
-                            [
-                                (
-                                    "quick-disk-read",
-                                    "读取趋势",
-                                    (|p: &Reading| p.disk_read) as fn(&Reading) -> Option<f64>,
-                                    colors.memory,
-                                ),
-                                (
-                                    "quick-disk-write",
-                                    "写入趋势",
-                                    (|p: &Reading| p.disk_write) as fn(&Reading) -> Option<f64>,
-                                    colors.network,
-                                ),
-                            ]
-                            .map(|(id, label, read, color)| {
-                                div().flex_1().min_w_0().child(trend(
-                                    &self.snapshot,
-                                    TrendRange::Recent,
-                                    id,
-                                    label,
-                                    read,
-                                    color,
-                                    peak(
-                                        &self.snapshot,
+                            .gap_3()
+                            .children([first, second].map(|(title, signal)| {
+                                div()
+                                    .id(title)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(note(title, theme).text_xs())
+                                    .child(div().h(px(35.)).child(trend(
+                                        snapshot,
                                         TrendRange::Recent,
-                                        &[|p| p.disk_read, |p| p.disk_write],
-                                    ),
-                                ))
-                            }),
-                        ),
-                    ),
-            )
-            .when(
-                self.snapshot
-                    .volumes
-                    .iter()
-                    .any(|v| v.mount.starts_with("/Volumes")),
-                |section| {
-                    section.child(
-                        panel_group(theme).children(
-                            self.snapshot
-                                .volumes
+                                        title,
+                                        title,
+                                        signal,
+                                        colors.gpu,
+                                        maximum,
+                                    )))
+                            })),
+                    )
+                    .when(metric == Metric::Network, |body| {
+                        body.children(
+                            snapshot
+                                .interfaces
                                 .iter()
+                                .filter(|interface| !interface.addresses.is_empty())
+                                .take(3)
                                 .enumerate()
-                                .filter(|(_, v)| v.mount.starts_with("/Volumes"))
-                                .map(|(index, volume)| {
-                                    metric(
-                                        ("external", index),
-                                        &volume.name,
+                                .map(|(index, interface)| {
+                                    metric_row(
+                                        ("interface", index),
+                                        &interface.name,
                                         format!(
-                                            "{} / {}",
-                                            metrics::capacity(volume.available),
-                                            metrics::capacity(volume.capacity)
+                                            "↓ {}  ↑ {}",
+                                            metrics::transfer(interface.receive),
+                                            metrics::transfer(interface.transmit)
                                         ),
                                         theme,
                                     )
                                 }),
-                        ),
-                    )
-                },
-            )
+                        )
+                    })
+                    .child(self.detail_link("硬件与磁盘", "--hardware", cx))
+                    .into_any_element()
+            }
+            Metric::Cpu | Metric::Gpu | Metric::Temperature => {
+                let (label, signal, color): (_, fn(&Reading) -> Option<f64>, _) = match metric {
+                    Metric::Cpu => ("CPU 近 5 分钟", |p| p.cpu, colors.cpu),
+                    Metric::Gpu => ("GPU 近 5 分钟", |p| p.gpu, colors.gpu),
+                    _ => ("温度近 5 分钟", |p| p.temperature, colors.cpu),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(note(label, theme).text_xs())
+                    .child(div().h(px(42.)).child(trend(
+                        snapshot,
+                        TrendRange::Recent,
+                        label,
+                        label,
+                        signal,
+                        color,
+                        100.,
+                    )))
+                    .child(self.detail_link("硬件与磁盘", "--hardware", cx))
+                    .into_any_element()
+            }
+        }
     }
 
-    fn memory(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+    fn detail_link(&self, label: &'static str, flag: &'static str, cx: &Context<Self>) -> Button {
+        Button::new("quick-details")
+            .label(label)
+            .small()
+            .ghost()
+            .icon(assets::IconName::ArrowUpRight)
+            .on_click(cx.listener(move |this, _, window, cx| this.open_page(flag, window, cx)))
+    }
+
+    fn memory(&self, theme: &Theme) -> impl IntoElement {
         let snapshot = &self.snapshot;
         let stats = snapshot.memory_details;
         let pair = |values: Option<(u64, u64)>| {
@@ -614,13 +688,8 @@ impl QuickPanel {
                 |(a, b)| format!("{} / {}", metrics::capacity(a), metrics::capacity(b)),
             )
         };
-        let limit = if self.all_apps {
-            snapshot.processes.len()
-        } else {
-            3
-        };
         panel_group(theme)
-            .child(metric(
+            .child(metric_row(
                 "memory-used",
                 "内存占用",
                 if snapshot.memory_total == 0 {
@@ -634,30 +703,40 @@ impl QuickPanel {
                 },
                 theme,
             ))
-            .child(metric(
+            .child(metric_row(
                 "memory-pressure",
                 "内存压力",
-                stats.map_or("不可用", |stats| stats.pressure_text()).into(),
+                stats.map_or("不可用", |s| s.pressure_text()).into(),
                 theme,
             ))
-            .child(metric(
+            .child(metric_row(
                 "memory-swap",
                 "交换空间",
                 swap_label(snapshot),
                 theme,
             ))
-            .child(metric(
+            .child(metric_row(
                 "memory-app",
                 "应用与有线",
-                pair(stats.map(|m| (m.app, m.wired))),
+                pair(stats.map(|s| (s.app, s.wired))),
                 theme,
             ))
-            .child(metric(
+            .child(metric_row(
                 "memory-cache",
                 "压缩与缓存",
-                pair(stats.map(|m| (m.compressed, m.cached))),
+                pair(stats.map(|s| (s.compressed, s.cached))),
                 theme,
             ))
+    }
+
+    fn memory_tools(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+        let snapshot = &self.snapshot;
+        let limit = if self.all_apps {
+            snapshot.processes.len()
+        } else {
+            3
+        };
+        panel_group(theme)
             .child(
                 div()
                     .flex()
@@ -748,7 +827,12 @@ impl QuickPanel {
     }
 
     fn tools(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
-        panel_group(theme)
+        let shortcuts = panel_group(theme)
+            .child(
+                Label::new("剪贴板与文件")
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
             .children(
                 [
                     ("status", "复制本机状态"),
@@ -787,12 +871,18 @@ impl QuickPanel {
                         cx.listener(move |this, _, window, cx| this.open_page(flag, window, cx)),
                     )
                 }),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(shortcuts)
+            .child(self.memory_tools(theme, cx))
     }
 
     fn select(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
-        self.rank.store(tab == Tab::Memory, Ordering::Relaxed);
+        self.rank.store(tab == Tab::Tools, Ordering::Relaxed);
         self.message = None;
         cx.notify();
     }
@@ -815,12 +905,10 @@ impl Render for QuickPanel {
         };
         let body = match self.tab {
             Tab::Overview => self.overview(theme, cx).into_any_element(),
-            Tab::Memory => self.memory(theme, cx).into_any_element(),
             Tab::Tools => self.tools(theme, cx).into_any_element(),
         };
         let content_id = match self.tab {
             Tab::Overview => "quick-overview",
-            Tab::Memory => "quick-memory",
             Tab::Tools => "quick-tools",
         };
         div()
@@ -886,7 +974,8 @@ impl Render for QuickPanel {
                     )
                     .child(
                         Button::new("panel-menu")
-                            .label("设置与退出")
+                            .icon(assets::IconName::Settings2)
+                            .tooltip("设置与退出")
                             .ghost()
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -958,7 +1047,7 @@ impl Render for QuickPanel {
                         .p_1()
                         .rounded_lg()
                         .bg(theme.muted)
-                        .children([Tab::Overview, Tab::Memory, Tab::Tools].map(|tab| {
+                        .children([Tab::Overview, Tab::Tools].map(|tab| {
                             let button = Button::new(tab.title())
                                 .label(tab.title())
                                 .small()
@@ -1003,6 +1092,7 @@ impl Render for QuickPanel {
                             .ghost()
                             .small()
                             .w_full()
+                            .icon(assets::IconName::ArrowUpRight)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_page("--overview", window, cx)
                             })),
@@ -1013,46 +1103,6 @@ impl Render for QuickPanel {
 
 fn panel_accent(theme: &Theme) -> Hsla {
     rgb(if theme.is_dark() { 0x77ddca } else { 0x08756a }).into()
-}
-
-fn reading(title: &'static str, value: String, accent: Hsla, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(title)
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .rounded_lg()
-        .bg(accent.opacity(0.1))
-        .px_3()
-        .py_2()
-        .child(note(title.to_owned(), theme))
-        .child(
-            Label::new(value)
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD),
-        )
-}
-
-fn thermal_reading(title: &'static str, value: String, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(title)
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .px_3()
-        .py_1()
-        .child(note(title.to_owned(), theme))
-        .child(
-            Label::new(value)
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD),
-        )
 }
 
 fn panel_group(theme: &Theme) -> Div {
@@ -1067,7 +1117,12 @@ fn panel_group(theme: &Theme) -> Div {
         .py_2()
 }
 
-fn metric(id: impl Into<ElementId>, title: &str, value: String, theme: &Theme) -> Stateful<Div> {
+fn metric_row(
+    id: impl Into<ElementId>,
+    title: &str,
+    value: String,
+    theme: &Theme,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()

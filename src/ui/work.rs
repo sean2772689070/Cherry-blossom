@@ -1580,6 +1580,17 @@ impl Workspace {
             })
     }
 
+    fn move_metric(&mut self, metric: Metric, delta: isize, cx: &mut Context<Self>) {
+        let metrics = &mut self.preferences.metrics;
+        if let Some(index) = metrics.iter().position(|value| *value == metric)
+            && let Some(destination) = index.checked_add_signed(delta)
+            && destination < metrics.len()
+        {
+            metrics.swap(index, destination);
+            self.save(cx);
+        }
+    }
+
     fn settings(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let surface = div()
             .id("settings-content")
@@ -1594,51 +1605,81 @@ impl Workspace {
             .border_color(theme.border)
             .rounded_lg();
         let preferences = &self.preferences;
+        let ordered = preferences.metrics.iter().copied().chain(
+            Metric::ALL
+                .into_iter()
+                .filter(|metric| !preferences.metrics.contains(metric)),
+        );
         surface
-            .child(Label::new("菜单栏指标").font_weight(FontWeight::SEMIBOLD))
-            .children(Metric::ALL.into_iter().map(|metric| {
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new("菜单栏指标").font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        Button::new("recommended-metrics")
+                            .label("使用推荐组合")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preferences.metrics = Metric::RECOMMENDED.to_vec();
+                                this.save(cx);
+                            })),
+                    ),
+            )
+            .child(note(
+                "已选指标按下列顺序显示。菜单栏空间不足时优先保留排在前面的指标。",
+                theme,
+            ))
+            .children(ordered.map(|metric| {
                 let position = preferences
                     .metrics
                     .iter()
                     .position(|active| *active == metric);
+                let selected = position.is_some();
                 div()
+                    .id(metric.abbreviation())
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
-                        Checkbox::new(metric.abbreviation())
-                            .label(metric.title())
-                            .checked(position.is_some())
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if *checked && !this.preferences.metrics.contains(&metric) {
-                                    this.preferences.metrics.push(metric);
-                                } else if !checked && this.preferences.metrics.len() > 1 {
-                                    this.preferences.metrics.retain(|value| *value != metric);
-                                }
-                                this.save(cx);
-                            })),
-                    )
-                    .when(position.is_some_and(|position| position > 0), |this| {
-                        this.child(
-                            Button::new(SharedString::from(format!(
-                                "up-{}",
-                                metric.abbreviation()
-                            )))
-                            .small()
-                            .ghost()
-                            .label("上移")
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let metrics = &mut this.preferences.metrics;
-                                    if let Some(index) =
-                                        metrics.iter().position(|value| *value == metric)
-                                        && index > 0
-                                    {
-                                        metrics.swap(index, index - 1);
+                        div().flex_1().child(
+                            Checkbox::new(metric.abbreviation())
+                                .label(metric.title())
+                                .checked(selected)
+                                .disabled(selected && preferences.metrics.len() == 1)
+                                .on_click(cx.listener(move |this, checked, _, cx| {
+                                    if *checked && !this.preferences.metrics.contains(&metric) {
+                                        this.preferences.metrics.push(metric);
+                                    } else if !checked && this.preferences.metrics.len() > 1 {
+                                        this.preferences.metrics.retain(|value| *value != metric);
                                     }
                                     this.save(cx);
-                                },
-                            )),
+                                })),
+                        ),
+                    )
+                    .when_some(position, |row, position| {
+                        row.child(
+                            Button::new(("move-up", position))
+                                .label("上移")
+                                .small()
+                                .ghost()
+                                .disabled(position == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.move_metric(metric, -1, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("move-down", position))
+                                .label("下移")
+                                .small()
+                                .ghost()
+                                .disabled(position + 1 >= preferences.metrics.len())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.move_metric(metric, 1, cx)
+                                })),
                         )
                     })
             }))

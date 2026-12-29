@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::component::{
     ActiveTheme, Sizable, Theme,
     button::{Button, ButtonVariants},
-    chart::LineChart,
     label::Label,
     table::{Column, DataTable, TableDelegate, TableState},
 };
@@ -875,37 +874,6 @@ fn rate(label: &'static str, number: Option<f64>, color: Hsla, theme: &Theme) ->
                 .text_sm()
                 .text_color(color),
         )
-}
-
-pub(super) fn chart(
-    snapshot: &Snapshot,
-    id: &'static str,
-    label: &'static str,
-    y: fn(&Reading) -> Option<f64>,
-    color: Hsla,
-    maximum: f64,
-) -> impl IntoElement {
-    LineChart::new(
-        snapshot
-            .history
-            .iter()
-            .enumerate()
-            .filter_map(move |(point, sample)| {
-                y(sample).map(|value| (SharedString::from(point.to_string()), value))
-            }),
-    )
-    .id(id)
-    .accessibility_label(label)
-    .x(|point| point.0.clone())
-    .y(|point| point.1)
-    .stroke(color)
-    .y_domain(0., maximum)
-    .x_axis(false)
-    .linear()
-    .grid_columns(6)
-    .y_padding(2., 2.)
-    .appear(false)
-    .interactive(false)
 }
 
 #[derive(Default)]
