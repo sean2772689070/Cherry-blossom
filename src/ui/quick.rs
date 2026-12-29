@@ -403,7 +403,7 @@ impl QuickPanel {
             preferences
                 .metrics
                 .iter()
-                .position(|selected| selected == metric)
+                .position(|selected| selected.overview_group() == *metric)
                 .unwrap_or(usize::MAX)
         });
         div().flex().flex_col().gap(px(5.)).children(rows.map(
@@ -496,7 +496,7 @@ impl QuickPanel {
     fn details(&self, metric: Metric, theme: &Theme, cx: &Context<Self>) -> AnyElement {
         let snapshot = &self.snapshot;
         let colors = MonitorColors::new(theme);
-        match metric {
+        match metric.overview_group() {
             Metric::Memory => self.memory(theme).into_any_element(),
             Metric::Fan => {
                 let actions = div()
@@ -666,6 +666,9 @@ impl QuickPanel {
                     )))
                     .child(self.detail_link("硬件与磁盘", "--hardware", cx))
                     .into_any_element()
+            }
+            Metric::NetworkDown | Metric::NetworkUp | Metric::DiskRead | Metric::DiskWrite => {
+                unreachable!("menu bar directions map to a grouped overview row")
             }
         }
     }

@@ -13,13 +13,19 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, sel};
-use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSFont, NSLineBreakMode, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusBarButton,
-    NSStatusItem, NSWorkspace,
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, sel,
 };
-use objc2_foundation::{NSString, NSTimer};
+use objc2_app_kit::{
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy,
+    NSAttributedStringAttachmentConveniences, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSFont, NSFontAttributeName, NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSMenu,
+    NSMenuItem, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextAttachment,
+    NSWorkspace,
+};
+use objc2_foundation::{
+    NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSString, NSTimer,
+};
 
 use crate::{
     metrics::{self, Collector, Snapshot},
@@ -668,57 +674,157 @@ fn local_login_item(enable: bool) -> Result<String> {
 const FONT_SIZES: [f64; 5] = [12., 11.5, 11., 10.5, 10.];
 const MIN_FONT: f64 = 10.;
 
+struct StatusReading {
+    metric: Metric,
+    value: String,
+}
+
 struct StatusParts {
-    metrics: Vec<String>,
+    metrics: Vec<StatusReading>,
     updates: usize,
     separator: &'static str,
+    show_labels: bool,
     preferred_width: f64,
     paused: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overflow {
+    None,
+    Count(usize),
+    Ellipsis,
+}
+
 struct StatusLayout {
-    title: String,
+    shown: usize,
+    overflow: Overflow,
     width: f64,
     font: f64,
-    hidden: usize,
 }
 
 fn choose_status(
     parts: &StatusParts,
     available: f64,
-    mut measure: impl FnMut(&str, f64) -> f64,
+    mut measure: impl FnMut(usize, Overflow, f64) -> f64,
 ) -> StatusLayout {
-    let render = |title, width, font, hidden| StatusLayout {
-        title,
-        width,
-        font,
-        hidden,
-    };
-    let prefix = if parts.paused { "⏸ " } else { "" };
-    let full = format!("{prefix}{}", parts.metrics.join(parts.separator));
+    let count = parts.metrics.len();
     let preferred = parts.preferred_width.min(available);
     for font in FONT_SIZES {
-        let width = measure(&full, font);
+        let overflow = Overflow::None;
+        let width = measure(count, overflow, font);
         if width <= preferred || (font == MIN_FONT && width <= available) {
-            return render(full, width, font, 0);
+            return StatusLayout {
+                shown: count,
+                overflow,
+                width,
+                font,
+            };
         }
     }
-    for shown in (1..parts.metrics.len()).rev() {
-        let hidden = parts.metrics.len() - shown;
-        let metrics = parts.metrics[..shown].join(parts.separator);
-        for title in [
-            format!("{prefix}{metrics}{}+{hidden}", parts.separator),
-            format!("{prefix}{metrics}"),
-        ] {
-            let width = measure(&title, MIN_FONT);
+    for shown in (1..count).rev() {
+        for overflow in [Overflow::Count(count - shown), Overflow::None] {
+            let width = measure(shown, overflow, MIN_FONT);
             if width <= available {
-                return render(title, width, MIN_FONT, hidden);
+                return StatusLayout {
+                    shown,
+                    overflow,
+                    width,
+                    font: MIN_FONT,
+                };
             }
         }
     }
-    let title = format!("{prefix}⋯");
-    let width = measure(&title, MIN_FONT);
-    render(title, width, MIN_FONT, parts.metrics.len())
+    let overflow = Overflow::Ellipsis;
+    let width = measure(0, overflow, MIN_FONT);
+    StatusLayout {
+        shown: 0,
+        overflow,
+        width,
+        font: MIN_FONT,
+    }
+}
+
+fn status_symbol(metric: Metric) -> &'static str {
+    match metric {
+        Metric::Cpu => "cpu",
+        Metric::Gpu => "display",
+        Metric::Memory => "memorychip",
+        Metric::NetworkDown => "arrow.down.circle",
+        Metric::NetworkUp => "arrow.up.circle",
+        Metric::Disk => "internaldrive",
+        Metric::DiskRead => "arrow.down.to.line",
+        Metric::DiskWrite => "arrow.up.to.line",
+        Metric::Temperature => "thermometer",
+        Metric::Fan => "fan",
+        Metric::Network => "network",
+        Metric::DiskIo => "externaldrive",
+    }
+}
+
+fn status_title(
+    parts: &StatusParts,
+    shown: usize,
+    overflow: Overflow,
+    font: &NSFont,
+) -> Retained<NSMutableAttributedString> {
+    let title = NSMutableAttributedString::new();
+    // The font attribute's key is an AppKit constant and its value must be an NSFont.
+    let attributes = NSDictionary::from_slices(&[unsafe { NSFontAttributeName }], &[font.as_ref()]);
+    let append = |text: &str| {
+        // The dictionary contains the single strongly typed AppKit font attribute.
+        let run = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(text),
+                Some(&attributes),
+            )
+        };
+        title.appendAttributedString(&run);
+    };
+    if parts.paused {
+        append("⏸ ");
+    }
+    let symbols =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(font.pointSize(), 0.23);
+    for (index, reading) in parts.metrics[..shown].iter().enumerate() {
+        if index != 0 {
+            append(parts.separator);
+        }
+        let metric = reading.metric;
+        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(status_symbol(metric)),
+            Some(&NSString::from_str(metric.title())),
+        )
+        .and_then(|image| image.imageWithSymbolConfiguration(&symbols));
+        if let Some(image) = symbol.as_ref() {
+            let attachment = NSTextAttachment::new();
+            let size = image.size();
+            let baseline = ((font.capHeight() - size.height) / 2.).floor();
+            attachment.setBounds(NSRect::new(NSPoint::new(0., baseline), size));
+            attachment.setImage(Some(image));
+            title.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
+                &attachment,
+            ));
+            append(" ");
+        }
+        if symbol.is_none() {
+            append(metric.abbreviation());
+            append(" ");
+        } else if parts.show_labels && metric != Metric::Fan {
+            append(metric.overview_group().abbreviation());
+            append(" ");
+        }
+        append(&reading.value);
+    }
+    match overflow {
+        Overflow::None => {}
+        Overflow::Count(count) => {
+            append(parts.separator);
+            append(&format!("+{count}"));
+        }
+        Overflow::Ellipsis => append("⋯"),
+    }
+    title
 }
 
 // Accessibility coordinates use the top edge of the primary display as the vertical origin.
@@ -820,30 +926,38 @@ fn update_button(
     marker: MainThreadMarker,
 ) {
     let budget = status_space(button, marker);
-    let layout = choose_status(parts, budget, |text, size| {
+    let layout = choose_status(parts, budget, |shown, overflow, size| {
         let font = NSFont::monospacedDigitSystemFontOfSize_weight(size, 0.);
         button.setFont(Some(&font));
-        button.setTitle(&NSString::from_str(text));
+        button.setAttributedTitle(&status_title(parts, shown, overflow, &font));
         (button.intrinsicContentSize().width + 4.).ceil()
     });
     let font = NSFont::monospacedDigitSystemFontOfSize_weight(layout.font, 0.);
     button.setFont(Some(&font));
-    button.setTitle(&NSString::from_str(&layout.title));
+    button.setAttributedTitle(&status_title(parts, layout.shown, layout.overflow, &font));
     if (layout.width - item.length()).abs() > 0.5 {
         item.setLength(layout.width);
     }
-    let full = parts.metrics.join(" · ");
+    let full = parts
+        .metrics
+        .iter()
+        .map(|reading| format!("{} {}", reading.metric.title(), reading.value))
+        .collect::<Vec<_>>()
+        .join(" · ");
     let paused = if parts.paused {
         "指标采样已暂停 · "
     } else {
         ""
     };
-    let more = if layout.hidden > 0 {
-        format!(" · 另有 {} 项，打开快速面板查看", layout.hidden)
+    let hidden = parts.metrics.len() - layout.shown;
+    let more = if hidden > 0 {
+        format!(" · 另有 {hidden} 项，打开快速面板查看")
     } else {
         String::new()
     };
-    button.setToolTip(Some(&NSString::from_str(&format!("{paused}{full}{more}"))));
+    let description = NSString::from_str(&format!("{paused}{full}{more}"));
+    button.setAccessibilityLabel(Some(&description));
+    button.setToolTip(Some(&description));
 }
 
 fn status_parts(
@@ -856,25 +970,20 @@ fn status_parts(
     let parts = preferences
         .metrics
         .iter()
+        .copied()
         .map(|metric| {
             let value = match metric {
                 Metric::Cpu => metrics::percentage(sample.cpu),
                 Metric::Memory => metrics::percentage(sample.memory),
-                Metric::Network => format!(
-                    "↓{} ↑{}",
-                    metrics::transfer(sample.receive),
-                    metrics::transfer(sample.transmit)
-                ),
+                Metric::NetworkDown => metrics::transfer(sample.receive),
+                Metric::NetworkUp => metrics::transfer(sample.transmit),
                 Metric::Disk => metrics::percentage(
                     snapshot
                         .menu_disk(&preferences.disk_path)
                         .and_then(|disk| disk.used_ratio()),
                 ),
-                Metric::DiskIo => format!(
-                    "读{} 写{}",
-                    metrics::transfer(sample.disk_read),
-                    metrics::transfer(sample.disk_write)
-                ),
+                Metric::DiskRead => metrics::transfer(sample.disk_read),
+                Metric::DiskWrite => metrics::transfer(sample.disk_write),
                 Metric::Gpu => metrics::percentage(sample.gpu),
                 Metric::Temperature => snapshot
                     .hardware
@@ -885,17 +994,17 @@ fn status_parts(
                     .fans
                     .first()
                     .map_or_else(|| "— RPM".into(), |value| format!("{value:.0} RPM")),
+                Metric::Network | Metric::DiskIo => {
+                    unreachable!("stored preferences expand both directions before sampling")
+                }
             };
-            if preferences.show_labels && *metric != Metric::Fan {
-                format!("{} {value}", metric.abbreviation())
-            } else {
-                value
-            }
+            StatusReading { metric, value }
         })
         .collect();
     StatusParts {
         metrics: parts,
         updates,
+        show_labels: preferences.show_labels,
         separator: if preferences.separators { " · " } else { "  " },
         preferred_width: preferences.maximum_width.clamp(120., 800.),
         paused,
@@ -908,22 +1017,38 @@ mod tests {
 
     fn parts() -> StatusParts {
         StatusParts {
-            metrics: ["CPU 12%", "MEM 62%", "NET ↓11 KB/s ↑9 KB/s"]
-                .map(str::to_owned)
-                .into(),
+            metrics: [
+                (Metric::Cpu, "12%"),
+                (Metric::Memory, "62%"),
+                (Metric::NetworkDown, "11 KB/s"),
+            ]
+            .map(|(metric, value)| StatusReading {
+                metric,
+                value: value.into(),
+            })
+            .into(),
             updates: 7,
             separator: " · ",
+            show_labels: true,
             preferred_width: 250.,
             paused: false,
         }
     }
 
+    fn measure(shown: usize, overflow: Overflow, size: f64) -> f64 {
+        let suffix = match overflow {
+            Overflow::None => 0,
+            Overflow::Count(_) => 5,
+            Overflow::Ellipsis => 1,
+        };
+        (shown * 10 + suffix) as f64 * size
+    }
+
     #[test]
     fn shrinks_to_the_minimum_then_grows_to_fit_all_metrics() {
-        let measure = |text: &str, size| text.chars().count() as f64 * size;
         let layout = choose_status(&parts(), 600., measure);
         assert_eq!(layout.font, MIN_FONT);
-        assert_eq!(layout.hidden, 0);
+        assert_eq!(layout.shown, 3);
         assert!(layout.width > parts().preferred_width);
         let mut wide = parts();
         wide.preferred_width = 700.;
@@ -932,14 +1057,16 @@ mod tests {
 
     #[test]
     fn constrained_menu_keeps_complete_priority_metrics() {
-        let measure = |text: &str, size| text.chars().count() as f64 * size;
         let layout = choose_status(&parts(), 205., measure);
         assert_eq!(layout.font, MIN_FONT);
-        assert_eq!(layout.title, "CPU 12% · MEM 62%");
-        assert_eq!(layout.hidden, 1);
+        assert_eq!(layout.shown, 2);
+        assert_eq!(layout.overflow, Overflow::None);
         assert!(layout.width <= 205.);
+        let layout = choose_status(&parts(), 255., measure);
+        assert_eq!(layout.shown, 2);
+        assert_eq!(layout.overflow, Overflow::Count(1));
         let layout = choose_status(&parts(), 36., measure);
-        assert_eq!(layout.title, "⋯");
-        assert_eq!(layout.hidden, 3);
+        assert_eq!(layout.shown, 0);
+        assert_eq!(layout.overflow, Overflow::Ellipsis);
     }
 }

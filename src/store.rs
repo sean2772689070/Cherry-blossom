@@ -24,16 +24,20 @@ pub enum Metric {
     Cpu,
     Memory,
     Network,
+    NetworkDown,
+    NetworkUp,
     Disk,
     #[serde(rename = "diskio")]
     DiskIo,
+    DiskRead,
+    DiskWrite,
     Gpu,
     Temperature,
     Fan,
 }
 
 impl Metric {
-    pub const ALL: [Self; 8] = [
+    const LEGACY_ORDER: [Self; 8] = [
         Self::Cpu,
         Self::Memory,
         Self::Network,
@@ -44,16 +48,65 @@ impl Metric {
         Self::Fan,
     ];
 
-    pub const RECOMMENDED: [Self; 5] =
-        [Self::Cpu, Self::Gpu, Self::Memory, Self::Network, Self::Fan];
+    pub const ALL: [Self; 10] = [
+        Self::Cpu,
+        Self::Gpu,
+        Self::Memory,
+        Self::NetworkDown,
+        Self::NetworkUp,
+        Self::Disk,
+        Self::DiskRead,
+        Self::DiskWrite,
+        Self::Temperature,
+        Self::Fan,
+    ];
+
+    pub const RECOMMENDED: [Self; 6] = [
+        Self::Cpu,
+        Self::Gpu,
+        Self::Memory,
+        Self::NetworkDown,
+        Self::NetworkUp,
+        Self::Fan,
+    ];
+
+    pub fn overview_group(self) -> Self {
+        match self {
+            Self::NetworkDown | Self::NetworkUp => Self::Network,
+            Self::DiskRead | Self::DiskWrite => Self::DiskIo,
+            _ => self,
+        }
+    }
+
+    fn normalize(metrics: Vec<Self>) -> Vec<Self> {
+        let mut seen = std::collections::HashSet::new();
+        let mut metrics: Vec<_> = metrics
+            .into_iter()
+            .flat_map(|metric| match metric {
+                Self::Network => [Some(Self::NetworkDown), Some(Self::NetworkUp)],
+                Self::DiskIo => [Some(Self::DiskRead), Some(Self::DiskWrite)],
+                _ => [Some(metric), None],
+            })
+            .flatten()
+            .filter(|metric| seen.insert(*metric))
+            .collect();
+        if metrics.is_empty() {
+            metrics.push(Self::Cpu);
+        }
+        metrics
+    }
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Cpu => "处理器",
             Self::Memory => "内存",
             Self::Network => "网速",
+            Self::NetworkDown => "网络下载",
+            Self::NetworkUp => "网络上传",
             Self::Disk => "磁盘容量",
             Self::DiskIo => "磁盘读写",
+            Self::DiskRead => "磁盘读取",
+            Self::DiskWrite => "磁盘写入",
             Self::Gpu => "图形处理器",
             Self::Temperature => "温度",
             Self::Fan => "风扇转速",
@@ -65,8 +118,12 @@ impl Metric {
             Self::Cpu => "CPU",
             Self::Memory => "MEM",
             Self::Network => "NET",
+            Self::NetworkDown => "NET↓",
+            Self::NetworkUp => "NET↑",
             Self::Disk => "SSD",
             Self::DiskIo => "I/O",
+            Self::DiskRead => "I/O↓",
+            Self::DiskWrite => "I/O↑",
             Self::Gpu => "GPU",
             Self::Temperature => "TEMP",
             Self::Fan => "RPM",
@@ -148,11 +205,7 @@ impl Store {
     pub fn preferences(&self) -> Preferences {
         let mut preferences: Preferences =
             read_json(&self.data.join("preferences.json")).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        preferences.metrics.retain(|metric| seen.insert(*metric));
-        if preferences.metrics.is_empty() {
-            preferences.metrics.push(Metric::Cpu);
-        }
+        preferences.metrics = Metric::normalize(preferences.metrics);
         preferences
     }
 
@@ -238,20 +291,15 @@ impl Store {
             let mut settings = Preferences::default();
             if let Some(old) = import::<PreviousMonitor>(&backup, "monitor.json", &mut report) {
                 if let Some(enabled) = old.enabled {
-                    settings.metrics.clear();
-                    for metric in old
+                    let ordered = old
                         .order
-                        .unwrap_or(Metric::ALL.into())
+                        .unwrap_or(Metric::LEGACY_ORDER.into())
                         .into_iter()
+                        .chain(Metric::LEGACY_ORDER)
                         .chain(Metric::ALL)
-                    {
-                        if enabled.contains(&metric) && !settings.metrics.contains(&metric) {
-                            settings.metrics.push(metric);
-                        }
-                    }
-                    if settings.metrics.is_empty() {
-                        settings.metrics.push(Metric::Cpu);
-                    }
+                        .filter(|metric| enabled.contains(metric))
+                        .collect();
+                    settings.metrics = Metric::normalize(ordered);
                 }
                 settings.interval = old.interval.unwrap_or(2.).clamp(1., 10.);
                 settings.disk_path = old.disk_path.unwrap_or(settings.disk_path);
@@ -426,6 +474,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn splits_legacy_metrics_in_place_and_keeps_independent_directions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store {
+            home: temp.path().into(),
+            data: temp.path().into(),
+            preview: false,
+        };
+        fs::write(
+            store.data.join("preferences.json"),
+            r#"{"metrics":["diskwrite","cpu","network","diskio","networkup","fan"]}"#,
+        )?;
+        let mut preferences = store.preferences();
+        assert_eq!(
+            preferences.metrics,
+            [
+                Metric::DiskWrite,
+                Metric::Cpu,
+                Metric::NetworkDown,
+                Metric::NetworkUp,
+                Metric::DiskRead,
+                Metric::Fan
+            ]
+        );
+        preferences.metrics.remove(2);
+        store.save_preferences(&preferences)?;
+        assert_eq!(store.preferences().metrics, preferences.metrics);
+        Ok(())
+    }
+
+    #[test]
     fn migration_snapshots_wal_data_and_imports_preferences_only_once() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
@@ -449,7 +527,10 @@ mod tests {
         };
         create_private_dir(&store.data)?;
         let report = store.migrate()?;
-        assert_eq!(store.preferences().metrics, [Metric::Network, Metric::Cpu]);
+        assert_eq!(
+            store.preferences().metrics,
+            [Metric::NetworkDown, Metric::NetworkUp, Metric::Cpu]
+        );
         assert_eq!(store.preferences().interval, 10.);
         assert!(
             report
@@ -471,7 +552,10 @@ mod tests {
         );
         fs::write(old.join("monitor.json"), r#"{"enabled":["memory"]}"#)?;
         assert_eq!(store.migrate()?.saved, report.saved);
-        assert_eq!(store.preferences().metrics, [Metric::Network, Metric::Cpu]);
+        assert_eq!(
+            store.preferences().metrics,
+            [Metric::NetworkDown, Metric::NetworkUp, Metric::Cpu]
+        );
         Ok(())
     }
 }
