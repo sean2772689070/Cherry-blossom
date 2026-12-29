@@ -24,7 +24,7 @@ use crate::{
 
 use super::{
     Close, REFRESH_INTERVAL,
-    monitor::{MonitorColors, chart, meter, swap_label},
+    monitor::{MonitorColors, TrendRange, chart, meter, peak, swap_label, trend},
     note,
 };
 
@@ -300,7 +300,7 @@ impl QuickPanel {
         let free = disk
             .map(|volume| metrics::capacity(volume.available))
             .unwrap_or_else(|| "—".into());
-        let peak = self.snapshot.network_peak();
+        let network_peak = self.snapshot.network_peak();
         div()
             .flex()
             .flex_col()
@@ -423,7 +423,7 @@ impl QuickPanel {
                                 "下载趋势",
                                 |reading: &Reading| reading.receive,
                                 colors.network,
-                                peak,
+                                network_peak,
                             )))
                             .child(div().flex_1().min_w_0().child(chart(
                                 &self.snapshot,
@@ -431,7 +431,7 @@ impl QuickPanel {
                                 "上传趋势",
                                 |reading: &Reading| reading.transmit,
                                 colors.gpu,
-                                peak,
+                                network_peak,
                             ))),
                     ),
             )
@@ -516,6 +516,62 @@ impl QuickPanel {
                             .small()
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| this.change_pause(cx))),
+                    ),
+            )
+            .child(
+                panel_group(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new("磁盘读写")
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(note(
+                                format!(
+                                    "读 {}  写 {}",
+                                    metrics::transfer(sample.disk_read),
+                                    metrics::transfer(sample.disk_write)
+                                ),
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div().flex().gap_2().h(px(23.)).children(
+                            [
+                                (
+                                    "quick-disk-read",
+                                    "读取趋势",
+                                    (|p: &Reading| p.disk_read) as fn(&Reading) -> Option<f64>,
+                                    colors.memory,
+                                ),
+                                (
+                                    "quick-disk-write",
+                                    "写入趋势",
+                                    (|p: &Reading| p.disk_write) as fn(&Reading) -> Option<f64>,
+                                    colors.network,
+                                ),
+                            ]
+                            .map(|(id, label, read, color)| {
+                                div().flex_1().min_w_0().child(trend(
+                                    &self.snapshot,
+                                    TrendRange::Recent,
+                                    id,
+                                    label,
+                                    read,
+                                    color,
+                                    peak(
+                                        &self.snapshot,
+                                        TrendRange::Recent,
+                                        &[|p| p.disk_read, |p| p.disk_write],
+                                    ),
+                                ))
+                            }),
+                        ),
                     ),
             )
             .when(

@@ -8,7 +8,7 @@ use sysinfo::{CpuRefreshKind, Disks, Networks, ProcessRefreshKind, ProcessesToUp
 
 use crate::platform::hardware::{Hardware, SensorReader};
 
-pub const HISTORY_SIZE: usize = 90;
+const HISTORY_SIZE: usize = 301;
 const METER_PERIOD: Duration = Duration::from_secs(1);
 const RANKING_PERIOD: Duration = Duration::from_secs(4);
 const DEVICE_PERIOD: Duration = Duration::from_secs(5);
@@ -16,6 +16,10 @@ const DEVICE_PERIOD: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Reading {
+    pub timestamp: u64,
+    pub disk_read: Option<f64>,
+    pub disk_write: Option<f64>,
+    pub fan_rpm: Option<f64>,
     pub cpu: Option<f64>,
     pub memory: Option<f64>,
     pub receive: Option<f64>,
@@ -24,10 +28,63 @@ pub struct Reading {
     pub temperature: Option<f64>,
 }
 
+impl Reading {
+    pub fn signals(self) -> [Option<f64>; 9] {
+        [
+            self.cpu,
+            self.memory,
+            self.receive,
+            self.transmit,
+            self.gpu,
+            self.temperature,
+            self.disk_read,
+            self.disk_write,
+            self.fan_rpm,
+        ]
+    }
+
+    pub fn from_signals(timestamp: u64, signals: [Option<f64>; 9]) -> Self {
+        let [
+            cpu,
+            memory,
+            receive,
+            transmit,
+            gpu,
+            temperature,
+            disk_read,
+            disk_write,
+            fan_rpm,
+        ] = signals;
+        Self {
+            timestamp,
+            cpu,
+            memory,
+            receive,
+            transmit,
+            gpu,
+            temperature,
+            disk_read,
+            disk_write,
+            fan_rpm,
+        }
+    }
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct NetworkInterface {
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub mtu: u64,
+    pub receive: Option<f64>,
+    pub transmit: Option<f64>,
+}
+
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Snapshot {
     pub history: VecDeque<Reading>,
+    pub minute_history: Vec<Reading>,
+    pub interfaces: Vec<NetworkInterface>,
     pub memory_used: u64,
     pub memory_total: u64,
     pub memory_details: Option<MemoryDetails>,
@@ -158,6 +215,8 @@ pub struct Collector {
     last_poll: Option<Instant>,
     last_ranking: Option<Instant>,
     last_devices: Option<Instant>,
+    disk_counters: BTreeMap<u64, [u64; 2]>,
+    network_counters: BTreeMap<std::ffi::OsString, [u64; 2]>,
     snapshot: Snapshot,
 }
 
@@ -171,6 +230,8 @@ impl Collector {
             last_poll: None,
             last_ranking: None,
             last_devices: None,
+            disk_counters: BTreeMap::new(),
+            network_counters: BTreeMap::new(),
             snapshot: Snapshot::default(),
         })
     }
@@ -187,22 +248,42 @@ impl Collector {
             .refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage());
         self.system.refresh_memory();
         self.networks.refresh(true);
-        let rates = elapsed
-            .filter(|period| *period < Duration::from_secs(30))
-            .map(|period| {
-                let totals = self
-                    .networks
-                    .iter()
-                    .filter(|(name, _)| *name != "lo0")
-                    .fold((0_u64, 0_u64), |(received, sent), (_, interface)| {
-                        (
-                            received.saturating_add(interface.received()),
-                            sent.saturating_add(interface.transmitted()),
-                        )
-                    });
-                let seconds = period.as_secs_f64();
-                (totals.0 as f64 / seconds, totals.1 as f64 / seconds)
-            });
+        let period = elapsed.filter(|period| *period < Duration::from_secs(30));
+        let counters = crate::platform::disk_io::counters().unwrap_or_default();
+        let disk_rates =
+            period.and_then(|period| total_rates(&self.disk_counters, &counters, period));
+        self.disk_counters = counters;
+
+        let network_counters: BTreeMap<_, _> = self
+            .networks
+            .iter()
+            .filter(|(name, _)| *name != "lo0")
+            .map(|(name, data)| {
+                (
+                    name.clone(),
+                    [data.total_received(), data.total_transmitted()],
+                )
+            })
+            .collect();
+        let rates = period
+            .and_then(|period| total_rates(&self.network_counters, &network_counters, period));
+        self.snapshot.interfaces = network_counters
+            .iter()
+            .map(|(name, current)| {
+                let data = &self.networks[name];
+                let rates = period.and_then(|period| {
+                    counter_rates(*self.network_counters.get(name)?, *current, period)
+                });
+                NetworkInterface {
+                    name: name.to_string_lossy().into_owned(),
+                    addresses: data.ip_networks().iter().map(ToString::to_string).collect(),
+                    mtu: data.mtu(),
+                    receive: rates.map(|rate| rate[0]),
+                    transmit: rates.map(|rate| rate[1]),
+                }
+            })
+            .collect();
+        self.network_counters = network_counters;
 
         self.snapshot.memory_used = self.system.used_memory();
         self.snapshot.memory_total = self.system.total_memory();
@@ -252,12 +333,16 @@ impl Collector {
             self.snapshot.history.pop_front();
         }
         self.snapshot.history.push_back(Reading {
-            cpu: elapsed.map(|_| self.system.global_cpu_usage().into()),
+            timestamp: crate::metrics_history::timestamp(),
+            cpu: period.map(|_| self.system.global_cpu_usage().into()),
             memory: ratio(self.snapshot.memory_used, self.snapshot.memory_total),
-            receive: rates.map(|rate| rate.0),
-            transmit: rates.map(|rate| rate.1),
+            receive: rates.map(|rate| rate[0]),
+            transmit: rates.map(|rate| rate[1]),
             gpu: self.snapshot.hardware.gpu,
             temperature: self.snapshot.hardware.temperature,
+            disk_read: disk_rates.map(|rate| rate[0]),
+            disk_write: disk_rates.map(|rate| rate[1]),
+            fan_rpm: self.snapshot.hardware.fans.first().copied(),
         });
         &self.snapshot
     }
@@ -266,8 +351,34 @@ impl Collector {
         self.last_poll = None;
         self.last_ranking = None;
         self.last_devices = None;
-        self.snapshot.history.clear();
+        self.disk_counters.clear();
+        self.network_counters.clear();
     }
+}
+
+fn counter_rates(previous: [u64; 2], current: [u64; 2], elapsed: Duration) -> Option<[f64; 2]> {
+    let seconds = elapsed.as_secs_f64();
+    if seconds == 0. {
+        return None;
+    }
+    Some([
+        current[0].checked_sub(previous[0])? as f64 / seconds,
+        current[1].checked_sub(previous[1])? as f64 / seconds,
+    ])
+}
+
+fn total_rates<K: Ord>(
+    previous: &BTreeMap<K, [u64; 2]>,
+    current: &BTreeMap<K, [u64; 2]>,
+    elapsed: Duration,
+) -> Option<[f64; 2]> {
+    let mut samples = current
+        .iter()
+        .filter_map(|(key, values)| counter_rates(*previous.get(key)?, *values, elapsed));
+    let baseline = samples.next()?;
+    Some(samples.fold(baseline, |total, rate| {
+        [total[0] + rate[0], total[1] + rate[1]]
+    }))
 }
 
 fn application_ranking(system: &System) -> Vec<ProcessGroup> {
@@ -352,4 +463,23 @@ fn units(mut amount: f64, base: f64, units: [&str; 5]) -> String {
         amount /= base;
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn ignores_unpaired_and_reset_counters_without_spikes() {
+        let old = BTreeMap::from([(0, [200, 300]), (1, [100, 100]), (2, [80, 90])]);
+        let new = BTreeMap::from([(0, [400, 600]), (1, [5, 150]), (3, [1_000_000, 4_000_000])]);
+        assert_eq!(
+            total_rates(&old, &new, Duration::from_secs(2)),
+            Some([100., 150.])
+        );
+        assert_eq!(
+            total_rates(&BTreeMap::new(), &new, Duration::from_secs(2)),
+            None
+        );
+    }
 }

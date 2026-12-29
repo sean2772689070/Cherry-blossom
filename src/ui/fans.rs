@@ -10,8 +10,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{monitor::panel, note, section_title};
+use super::{
+    monitor::{MonitorColors, TrendRange, panel, trend},
+    note, section_title,
+};
 use crate::{
+    metrics::Snapshot,
     platform::{
         hardware::{self, FanMode, FanRequest, FanService},
         monitor_link,
@@ -22,6 +26,7 @@ use crate::{
 pub struct FansPage {
     store: Store,
     service: Option<FanService>,
+    snapshot: Snapshot,
     temperature: Option<f64>,
     reading: Option<f64>,
     speed: Entity<InputState>,
@@ -54,19 +59,24 @@ impl FansPage {
         let monitor = cx.spawn_in(window, async move |view, cx| {
             loop {
                 let source = source.clone();
-                let (service, temperature, reading) = executor
+                let (service, snapshot, temperature, reading) = executor
                     .spawn(async move {
                         let snapshot = monitor_link::ready_snapshot(&source, false).ok();
                         let temperature =
                             snapshot.as_ref().and_then(|data| data.hardware.temperature);
-                        let reading = snapshot.and_then(|data| data.hardware.fans.first().copied());
-                        (hardware::fan_service(), temperature, reading)
+                        let reading = snapshot
+                            .as_ref()
+                            .and_then(|data| data.hardware.fans.first().copied());
+                        (hardware::fan_service(), snapshot, temperature, reading)
                     })
                     .await;
                 if !matches!(
                     cx.update(|_, cx| view.update(cx, |this, cx| {
                         if !this.busy {
                             this.service = Some(service);
+                        }
+                        if let Some(snapshot) = snapshot {
+                            this.snapshot = snapshot;
                         }
                         this.temperature = temperature;
                         this.reading = reading;
@@ -82,6 +92,7 @@ impl FansPage {
         Self {
             store,
             service: None,
+            snapshot: Snapshot::default(),
             temperature: None,
             reading: None,
             speed,
@@ -173,21 +184,30 @@ impl FansPage {
 impl Render for FansPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (connection, mode, rpm) = match self.service {
-            Some(FanService::Ready { mode, rpm }) => (
+        let (connection, mode, rpm, target) = match self.service {
+            Some(FanService::Ready { mode, rpm, target }) => (
                 "控制服务已连接",
                 match mode {
                     FanMode::Automatic => "系统自动",
                     FanMode::Manual => "手动控制中",
+                    FanMode::Curve => "手动温控曲线",
+                    FanMode::Fixed => "固定转速",
                     FanMode::Unknown => "读取模式失败",
                 },
                 rpm,
+                if mode == FanMode::Automatic {
+                    None
+                } else {
+                    target
+                },
             ),
-            Some(FanService::NeedsApproval) => ("等待 macOS 批准控制服务", "模式未读取", None),
-            Some(FanService::NeedsRegistration) => ("控制服务尚未注册", "模式未读取", None),
-            Some(FanService::Starting) => ("已注册，等待控制服务连接", "模式未读取", None),
-            Some(FanService::Unavailable) => ("控制服务不可用", "模式未读取", None),
-            None => ("正在检测控制服务", "正在读取", None),
+            Some(FanService::NeedsApproval) => {
+                ("等待 macOS 批准控制服务", "模式未读取", None, None)
+            }
+            Some(FanService::NeedsRegistration) => ("控制服务尚未注册", "模式未读取", None, None),
+            Some(FanService::Starting) => ("已注册，等待控制服务连接", "模式未读取", None, None),
+            Some(FanService::Unavailable) => ("控制服务不可用", "模式未读取", None, None),
+            None => ("正在检测控制服务", "正在读取", None, None),
         };
         let rpm = rpm
             .or(self.reading)
@@ -198,6 +218,50 @@ impl Render for FansPage {
         let ready = matches!(self.service, Some(FanService::Ready { .. }));
         let blocked = self.busy || !ready || self.store.preview;
         let wide = window.viewport_size().width >= px(1040.);
+        let colors = MonitorColors::new(theme);
+        let recent = panel(theme)
+            .child(Label::new("近 5 分钟散热趋势").font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div().flex().gap_4().children(
+                    [
+                        (
+                            "fan-temp-history",
+                            "CPU 温度",
+                            (|p: &crate::metrics::Reading| p.temperature)
+                                as fn(&crate::metrics::Reading) -> Option<f64>,
+                            colors.cpu,
+                            100.,
+                        ),
+                        (
+                            "fan-rpm-history",
+                            "风扇转速",
+                            (|p: &crate::metrics::Reading| p.fan_rpm)
+                                as fn(&crate::metrics::Reading) -> Option<f64>,
+                            colors.memory,
+                            4200.,
+                        ),
+                    ]
+                    .map(|(id, label, read, color, maximum)| {
+                        div()
+                            .id(label)
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(note(label, theme))
+                            .child(div().h(px(45.)).child(trend(
+                                &self.snapshot,
+                                TrendRange::Recent,
+                                id,
+                                label,
+                                read,
+                                color,
+                                maximum,
+                            )))
+                    }),
+                ),
+            );
         let fixed = panel(theme)
             .flex_1()
             .min_w_0()
@@ -333,6 +397,13 @@ impl Render for FansPage {
                                     [
                                         ("当前模式", mode.to_owned()),
                                         ("风扇转速", rpm),
+                                        (
+                                            "目标转速",
+                                            target.map_or_else(
+                                                || "—".into(),
+                                                |value| format!("{value:.0} RPM"),
+                                            ),
+                                        ),
                                         ("CPU 温度", temperature),
                                     ]
                                     .map(|(name, value)| {
@@ -386,6 +457,7 @@ impl Render for FansPage {
                                     )),
                             ),
                     )
+                    .child(recent)
                     .when_some(self.feedback.as_ref(), |body, (message, failed)| {
                         body.child(
                             Label::new(message.clone())

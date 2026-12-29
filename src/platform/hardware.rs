@@ -175,12 +175,18 @@ unsafe extern "C" {}
 pub enum FanMode {
     Automatic,
     Manual,
+    Curve,
+    Fixed,
     Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FanService {
-    Ready { mode: FanMode, rpm: Option<f64> },
+    Ready {
+        mode: FanMode,
+        rpm: Option<f64>,
+        target: Option<f64>,
+    },
     NeedsApproval,
     NeedsRegistration,
     Starting,
@@ -229,7 +235,19 @@ pub fn fan_service() -> FanService {
             .and_then(|part| part.strip_prefix("rpm="))
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|rpm| (0.0..=30_000.).contains(rpm));
-        return FanService::Ready { mode, rpm };
+        let target = parts
+            .next()
+            .and_then(|part| part.strip_prefix("target="))
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| (0.0..=30_000.).contains(value));
+        let mode = match (mode, parts.next()) {
+            (FanMode::Manual, Some("strategy=fixed")) => FanMode::Fixed,
+            (FanMode::Manual, Some(strategy)) if strategy.starts_with("strategy=curve=") => {
+                FanMode::Curve
+            }
+            _ => mode,
+        };
+        return FanService::Ready { mode, rpm, target };
     }
     registration_service().map_or(FanService::Unavailable, |service| {
         registration_status(&service)

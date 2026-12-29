@@ -24,12 +24,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use objc2_foundation::{NSData, NSDictionary, NSString};
+use objc2_foundation::{NSData, NSDictionary, NSProcessInfo, NSProcessInfoThermalState, NSString};
 use wire::{FanCommand, FanRequest, SOCKET};
 
 const CEILING: f64 = 4_200.;
 const LEASE: Duration = Duration::from_secs(19);
 const LIMIT: f64 = 85.;
+const COOLDOWN: Duration = Duration::from_secs(12);
+const DROP_PER_SECOND: f64 = 100.;
+const CHANGE_DEADBAND: f64 = 40.;
 const MODE: [u8; 4] = *b"F0Md";
 const TARGET: [u8; 4] = *b"F0Tg";
 const TEST: [u8; 4] = *b"Ftst";
@@ -140,6 +143,7 @@ struct Control {
     restoring: bool,
     sampled: Instant,
     last_target: f64,
+    cooling_since: Option<Instant>,
 }
 
 impl Control {
@@ -151,6 +155,7 @@ impl Control {
             restoring: false,
             sampled: Instant::now(),
             last_target: 0.,
+            cooling_since: None,
         };
         state.restore();
         ensure!(!state.restoring, "automatic fan mode could not be verified");
@@ -166,7 +171,15 @@ impl Control {
                     _ => "unknown",
                 };
                 let rpm = self.hardware.number(*b"F0Ac").context("风扇读数不可用")?;
-                Ok(format!("mode={control} rpm={rpm:.0}"))
+                let target = self.hardware.number(TARGET).unwrap_or_default();
+                let strategy = match self.lease.map(|(request, _)| request) {
+                    Some(FanRequest::Curve { start, end }) => format!("curve={start}-{end}"),
+                    Some(FanRequest::Fixed(_)) => "fixed".into(),
+                    _ => "system".into(),
+                };
+                Ok(format!(
+                    "mode={control} rpm={rpm:.0} target={target:.0} strategy={strategy}"
+                ))
             }
             FanCommand::Set(request) => self.apply(request),
             FanCommand::Renew(request) => {
@@ -191,7 +204,13 @@ impl Control {
         ensure!(!self.restoring, "风扇控制正在恢复");
         let now = Instant::now();
         let (temperature, minimum, maximum) = self.conditions()?;
-        let target = target(request, temperature, minimum, maximum)?;
+        let mut target = target(request, temperature, minimum, maximum)?;
+        if matches!(request, FanRequest::Curve { .. })
+            && let Some(rpm) = self.hardware.number(*b"F0Ac")
+            && (minimum..=maximum).contains(&rpm)
+        {
+            target = target.max(rpm);
+        }
         if self.lease.is_some_and(|(previous, _)| previous == request)
             && self.hardware.number(MODE) == Some(1.)
         {
@@ -207,7 +226,9 @@ impl Control {
         result?;
         self.restoring = false;
         self.last_target = target;
-        self.lease = Some((request, now + LEASE));
+        self.cooling_since = None;
+        self.sampled = Instant::now();
+        self.lease = Some((request, self.sampled + LEASE));
         Ok(format!("风扇控制已启用 · {target:.0} RPM"))
     }
 
@@ -255,6 +276,10 @@ impl Control {
 
     fn conditions(&self) -> Result<(f64, f64, f64)> {
         ensure!(!STOP.load(Ordering::Relaxed), "风扇服务正在退出");
+        ensure!(
+            NSProcessInfo::processInfo().thermalState() < NSProcessInfoThermalState::Serious,
+            "系统热压力升高，已交回系统控制"
+        );
         let temperature = [
             *b"Tp01", *b"Tp05", *b"Tp09", *b"Tp0D", *b"Tp0Y", *b"Tp0b", *b"Tp0e", *b"Te05",
             *b"Te0S",
@@ -292,7 +317,9 @@ impl Control {
         if Instant::now() >= deadline {
             self.restore();
         } else if self.sampled.elapsed() >= Duration::from_secs(1) {
-            self.sampled = Instant::now();
+            let now = Instant::now();
+            let interval = now - self.sampled;
+            self.sampled = now;
             let Ok((temperature, minimum, maximum)) = self.conditions() else {
                 self.restore();
                 return;
@@ -310,14 +337,34 @@ impl Control {
                 self.restore();
                 return;
             }
-            if (target - self.last_target).abs() >= 40.0 {
-                if self.hardware.set(TARGET, target)
-                    && self
-                        .hardware
-                        .number(TARGET)
-                        .is_some_and(|value| (value - target).abs() <= 2.)
+            let next = match request {
+                FanRequest::Curve { end, .. } => {
+                    let below = target < self.last_target && temperature < f64::from(end);
+                    if below {
+                        self.cooling_since.get_or_insert(now);
+                    } else {
+                        self.cooling_since = None;
+                    }
+                    let cooling = self.cooling_since.map(|start| now - start);
+                    curve_step(
+                        target,
+                        self.last_target,
+                        cooling,
+                        interval,
+                        temperature >= f64::from(end),
+                    )
+                }
+                _ => target,
+            }
+            .clamp(minimum, maximum);
+            if (next - self.last_target).abs() >= 1. {
+                let _ = self.hardware.set(TARGET, next);
+                if self
+                    .hardware
+                    .number(TARGET)
+                    .is_some_and(|value| (value - next).abs() <= 2.)
                 {
-                    self.last_target = target;
+                    self.last_target = next;
                 } else {
                     self.restore();
                 }
@@ -327,6 +374,7 @@ impl Control {
 
     fn restore(&mut self) {
         self.lease = None;
+        self.cooling_since = None;
         if !matches!(self.hardware.number(MODE), Some(0. | 3.)) {
             self.hardware.set(MODE, 0.);
         }
@@ -353,6 +401,22 @@ impl Drop for Control {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+fn curve_step(
+    desired: f64,
+    current: f64,
+    cooling: Option<Duration>,
+    elapsed: Duration,
+    at_ceiling: bool,
+) -> f64 {
+    if at_ceiling || desired >= current + CHANGE_DEADBAND {
+        desired
+    } else if desired < current && cooling.is_some_and(|duration| duration >= COOLDOWN) {
+        desired.max(current - DROP_PER_SECOND * elapsed.as_secs_f64().min(2.))
+    } else {
+        current
     }
 }
 
@@ -498,6 +562,22 @@ fn authorize(peer: &UnixStream, requirement: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn curve_rises_immediately_and_descends_after_a_sustained_cooldown() {
+        let tick = Duration::from_secs(1);
+        assert_eq!(curve_step(2_800., 2_000., None, tick, false), 2_800.);
+        assert_eq!(
+            curve_step(1_400., 2_000., Some(COOLDOWN - tick), tick, false),
+            2_000.
+        );
+        assert_eq!(
+            curve_step(1_400., 2_000., Some(COOLDOWN), tick, false),
+            1_900.
+        );
+        assert_eq!(curve_step(4_200., 4_185., None, tick, true), 4_200.);
+        assert_eq!(curve_step(2_010., 2_000., None, tick, false), 2_000.);
+    }
+
     #[test]
     fn upper_bound_and_thermal_guard_apply_to_all_manual_modes() {
         assert!(target(FanRequest::Fixed(4_201), 50., 1_000., 4_200.).is_err());

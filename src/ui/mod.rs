@@ -272,7 +272,7 @@ impl Shell {
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let monitor = cx.new(|cx| Monitor::new(page, window, cx));
+        let monitor = cx.new(|cx| Monitor::new(store.clone(), page, window, cx));
         let mouse = (page == Page::Mouse)
             .then(|| cx.new(|cx| mouse::MousePage::new(store.clone(), window, cx)));
         let fans = (page == Page::Fans)

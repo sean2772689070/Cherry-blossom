@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::{
-    ActiveTheme, Theme,
+    ActiveTheme, Sizable, Theme,
+    button::{Button, ButtonVariants},
     chart::LineChart,
     label::Label,
     table::{Column, DataTable, TableDelegate, TableState},
@@ -10,10 +11,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Page, REFRESH_INTERVAL, note, petal, section_title};
-use crate::metrics::{self, Collector, ProcessGroup, Reading, Snapshot};
+use crate::{
+    metrics::{self, Collector, ProcessGroup, Reading, Snapshot},
+    platform::monitor_link,
+    store::Store,
+};
 
 pub struct Monitor {
     page: Page,
+    store: Store,
+    range: TrendRange,
+    paused: bool,
     collector: Arc<Mutex<Option<Collector>>>,
     snapshot: Snapshot,
     sampling: Option<Task<()>>,
@@ -22,7 +30,7 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Store, page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ranking = cx.new(|cx| {
             TableState::new(Ranking::default(), window, cx)
                 .col_movable(false)
@@ -35,6 +43,9 @@ impl Monitor {
         });
         let mut state = Self {
             page,
+            store,
+            range: TrendRange::Recent,
+            paused: false,
             collector: Arc::new(Mutex::new(Collector::new().ok())),
             snapshot: Snapshot::default(),
             ranking,
@@ -65,26 +76,40 @@ impl Monitor {
 
         let collector = self.collector.clone();
         let executor = cx.background_executor().clone();
+        let store = self.store.clone();
         self.sampling = Some(cx.spawn_in(window, async move |view, cx| {
-            let mut resumed = true;
             loop {
                 let collector = collector.clone();
-                let snapshot = executor
+                let store = store.clone();
+                let (snapshot, paused) = executor
                     .spawn(async move {
-                        let mut source = collector.lock().expect("采样线程异常退出");
-                        let Some(collector) = source.as_mut() else {
-                            return Snapshot::default();
-                        };
-                        if resumed {
-                            collector.reset();
+                        let paused = monitor_link::paused(&store);
+                        if let Ok(snapshot) = monitor_link::ready_snapshot(&store, true)
+                            && !snapshot.history.is_empty()
+                        {
+                            return (Some(snapshot), paused);
                         }
-                        collector.poll(true, true).clone()
+                        let fallback = (!paused)
+                            .then(|| {
+                                let mut source = collector.lock().ok()?;
+                                let collector = source.as_mut()?;
+                                let mut snapshot = collector.poll(true, true).clone();
+                                snapshot.minute_history =
+                                    crate::metrics_history::History::load(&store).readings();
+                                Some(snapshot)
+                            })
+                            .flatten();
+                        (fallback, paused)
                     })
                     .await;
-                resumed = false;
                 let updated = cx.update(|_, cx| {
                     view.update(cx, |this, cx| {
-                        this.receive(snapshot, cx);
+                        this.paused = paused;
+                        if let Some(snapshot) = snapshot {
+                            this.receive(snapshot, cx);
+                        } else {
+                            cx.notify();
+                        }
                     })
                 });
                 if !matches!(updated, Ok(Ok(()))) {
@@ -109,7 +134,24 @@ impl Monitor {
         cx.notify();
     }
 
-    fn overview(&self, theme: &Theme) -> impl IntoElement {
+    fn range_picker(&self, cx: &Context<Self>) -> impl IntoElement {
+        div().flex().gap_1().children(TrendRange::ALL.map(|range| {
+            let button = Button::new(range.title())
+                .small()
+                .label(range.title())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.range = range;
+                    cx.notify();
+                }));
+            if range == self.range {
+                button.outline()
+            } else {
+                button.ghost()
+            }
+        }))
+    }
+
+    fn overview(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let snapshot = &self.snapshot;
         let sample = snapshot.history.back().copied().unwrap_or_default();
         let colors = MonitorColors::new(theme);
@@ -152,12 +194,12 @@ impl Monitor {
                     .justify_between()
                     .gap_2()
                     .child(Label::new("系统负载").font_weight(FontWeight::SEMIBOLD))
-                    .child(note("最近 90 次采样", theme)),
+                    .child(self.range_picker(cx)),
             )
             .child(div().flex().gap_3().children(signals.map(
                 |(id, name, value, caption, color, history)| {
                     div()
-                        .id(id)
+                        .id(name)
                         .flex_1()
                         .min_w_0()
                         .flex()
@@ -175,7 +217,7 @@ impl Monitor {
                         .child(
                             div()
                                 .h(px(40.))
-                                .child(chart(snapshot, id, name, history, color, 100.)),
+                                .child(trend(snapshot, self.range, id, name, history, color, 100.)),
                         )
                         .child(note(caption, theme))
                 },
@@ -206,13 +248,18 @@ impl Monitor {
                             .flex_1()
                             .min_w_0()
                             .child(rate(title, value, color, theme))
-                            .child(div().h(px(32.)).child(chart(
+                            .child(div().h(px(32.)).child(trend(
                                 snapshot,
+                                self.range,
                                 id,
                                 title,
                                 history,
                                 color,
-                                snapshot.network_peak(),
+                                peak(
+                                    snapshot,
+                                    self.range,
+                                    &[|point| point.receive, |point| point.transmit],
+                                ),
                             )))
                     }),
                 ),
@@ -253,10 +300,11 @@ impl Monitor {
             .gap_3()
             .child(summary)
             .child(network)
+            .child(io_panel(snapshot, self.range, theme))
             .child(summary_strip)
     }
 
-    fn hardware(&self, window: &Window, theme: &Theme) -> impl IntoElement {
+    fn hardware(&self, window: &Window, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let snapshot = &self.snapshot;
         let hardware = &snapshot.hardware;
         let wide = window.viewport_size().width >= px(1080.);
@@ -282,8 +330,9 @@ impl Monitor {
                     )
                     .child(note("CPU 温度", theme)),
             )
-            .child(div().h(px(55.)).child(chart(
+            .child(div().h(px(55.)).child(trend(
                 snapshot,
+                self.range,
                 "temperature",
                 "CPU 温度趋势",
                 |p| p.temperature,
@@ -391,6 +440,7 @@ impl Monitor {
             .flex_col()
             .gap_3()
             .overflow_y_scroll()
+            .child(self.range_picker(cx))
             .child(
                 div()
                     .flex()
@@ -399,7 +449,9 @@ impl Monitor {
                     .child(thermal)
                     .child(cores),
             )
+            .child(io_panel(snapshot, self.range, theme))
             .child(storage)
+            .child(interface_panel(snapshot, theme))
     }
 }
 
@@ -415,7 +467,9 @@ impl Render for Monitor {
             .flex_shrink_0()
             .child(section_title(self.page.name()))
             .child(note(
-                if ready {
+                if self.paused {
+                    "采样暂停"
+                } else if ready {
                     "每秒更新"
                 } else {
                     "正在建立采样基线…"
@@ -438,9 +492,12 @@ impl Render for Monitor {
             .p_5()
             .child(header);
         content = match self.page {
-            Page::Hardware => {
-                content.child(div().flex_1().min_h_0().child(self.hardware(window, theme)))
-            }
+            Page::Hardware => content.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.hardware(window, theme, cx)),
+            ),
             Page::Processes => content.child(div().flex_1().min_h_0().child(ranking())),
             _ => content.child(
                 div()
@@ -453,7 +510,7 @@ impl Render for Monitor {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(self.overview(theme))
+                            .child(self.overview(theme, cx))
                             .child(
                                 div()
                                     .h(px(335.))
@@ -510,6 +567,241 @@ pub(super) fn panel(theme: &Theme) -> Div {
         .border_1()
         .border_color(theme.border)
         .bg(theme.popover)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrendRange {
+    Recent,
+    Hour,
+    Day,
+}
+
+impl TrendRange {
+    const ALL: [Self; 3] = [Self::Recent, Self::Hour, Self::Day];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Recent => "近 5 分钟",
+            Self::Hour => "近 1 小时",
+            Self::Day => "近 24 小时",
+        }
+    }
+
+    fn seconds(self) -> u64 {
+        match self {
+            Self::Recent => 300,
+            Self::Hour => 3600,
+            Self::Day => 86400,
+        }
+    }
+
+    fn points(self, snapshot: &Snapshot) -> impl Iterator<Item = &Reading> {
+        let start = trend_end(snapshot, self).saturating_sub(self.seconds());
+        let live = matches!(self, Self::Recent);
+        snapshot
+            .history
+            .iter()
+            .filter(move |_| live)
+            .chain(snapshot.minute_history.iter().filter(move |_| !live))
+            .filter(move |point| point.timestamp >= start)
+    }
+}
+
+fn trend_end(snapshot: &Snapshot, range: TrendRange) -> u64 {
+    let newest = snapshot
+        .history
+        .back()
+        .map(|point| point.timestamp)
+        .unwrap_or_else(crate::metrics_history::timestamp);
+    if matches!(range, TrendRange::Recent) {
+        newest
+    } else {
+        newest / 60 * 60
+    }
+}
+
+pub(super) fn peak(snapshot: &Snapshot, range: TrendRange, signals: &[Signal]) -> f64 {
+    range.points(snapshot).fold(1024., |peak, point| {
+        signals
+            .iter()
+            .filter_map(|read| read(point))
+            .fold(peak, f64::max)
+    })
+}
+
+pub(super) fn trend(
+    snapshot: &Snapshot,
+    range: TrendRange,
+    id: &'static str,
+    label: &'static str,
+    read: Signal,
+    color: Hsla,
+    maximum: f64,
+) -> impl IntoElement {
+    let end = trend_end(snapshot, range);
+    let width = range.seconds();
+    let start = end.saturating_sub(width);
+    let gap = if range == TrendRange::Recent { 4 } else { 60 };
+    let points = range
+        .points(snapshot)
+        .filter_map(|point| Some((point.timestamp, read(point)?)))
+        .collect::<Vec<_>>();
+    div()
+        .id(id)
+        .relative()
+        .size_full()
+        .child(
+            div()
+                .absolute()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .children((0..3).map(|_| div().h(px(1.)).w_full().bg(color.opacity(0.14)))),
+        )
+        .when(points.is_empty(), |plot| {
+            plot.child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Label::new("暂无数据").text_xs().text_color(color)),
+            )
+        })
+        .child(
+            canvas(
+                move |_, _, _| points,
+                move |bounds, points, window, _| {
+                    let mut previous = None;
+                    let mut path = PathBuilder::stroke(px(1.6));
+                    for (timestamp, value) in points {
+                        let x = bounds.left()
+                            + bounds.size.width
+                                * ((timestamp.saturating_sub(start) as f64 / width as f64)
+                                    .clamp(0., 1.) as f32);
+                        let y = bounds.bottom()
+                            - px(1.)
+                            - (bounds.size.height - px(2.))
+                                * ((value / maximum).clamp(0., 1.) as f32);
+                        let point = gpui_kit::point(x, y);
+                        if previous.is_some_and(|last| timestamp.saturating_sub(last) <= gap) {
+                            path.line_to(point);
+                        } else {
+                            path.move_to(point);
+                            path.line_to(gpui_kit::point(x - px(1.), y));
+                            path.move_to(point);
+                        }
+                        previous = Some(timestamp);
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
+        })
+}
+
+fn io_panel(snapshot: &Snapshot, range: TrendRange, theme: &Theme) -> impl IntoElement {
+    let sample = snapshot.history.back().copied().unwrap_or_default();
+    let colors = MonitorColors::new(theme);
+    let disk_peak = peak(snapshot, range, &[|p| p.disk_read, |p| p.disk_write]);
+    panel(theme)
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(Label::new("磁盘读写").font_weight(FontWeight::SEMIBOLD))
+                .child(note("存储设备合计", theme)),
+        )
+        .child(
+            div().flex().gap_4().children(
+                [
+                    (
+                        "disk-read",
+                        "读取",
+                        sample.disk_read,
+                        (|p: &Reading| p.disk_read) as Signal,
+                        colors.memory,
+                    ),
+                    (
+                        "disk-write",
+                        "写入",
+                        sample.disk_write,
+                        (|p: &Reading| p.disk_write) as Signal,
+                        colors.network,
+                    ),
+                ]
+                .map(|(id, title, value, read, color)| {
+                    div()
+                        .id(title)
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(rate(title, value, color, theme))
+                        .child(
+                            div()
+                                .h(px(36.))
+                                .child(trend(snapshot, range, id, title, read, color, disk_peak)),
+                        )
+                }),
+            ),
+        )
+}
+
+fn interface_panel(snapshot: &Snapshot, theme: &Theme) -> impl IntoElement {
+    panel(theme)
+        .child(Label::new("网络接口").font_weight(FontWeight::SEMIBOLD))
+        .when(snapshot.interfaces.is_empty(), |panel| {
+            panel.child(note("当前没有可用的网络接口读数", theme))
+        })
+        .children(snapshot.interfaces.iter().map(|interface| {
+            let addresses = if interface.addresses.is_empty() {
+                "无 IP 地址".into()
+            } else {
+                interface.addresses.join(" · ")
+            };
+            div()
+                .id(SharedString::from(interface.name.clone()))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .py_2()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(Label::new(interface.name.clone()).font_weight(FontWeight::MEDIUM))
+                        .child(note(
+                            format!(
+                                "↓ {}  ↑ {}",
+                                metrics::transfer(interface.receive),
+                                metrics::transfer(interface.transmit)
+                            ),
+                            theme,
+                        )),
+                )
+                .child(note(
+                    if interface.mtu == 0 {
+                        addresses
+                    } else {
+                        format!("{addresses} · MTU {}", interface.mtu)
+                    },
+                    theme,
+                ))
+        }))
 }
 
 type Signal = fn(&Reading) -> Option<f64>;

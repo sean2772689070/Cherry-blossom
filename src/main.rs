@@ -1,5 +1,6 @@
 mod maintenance;
 mod metrics;
+mod metrics_history;
 mod platform;
 mod store;
 mod ui;
@@ -35,11 +36,14 @@ fn run() -> Result<()> {
         let state = monitor.poll(false, false);
         let sample = state.history.back().copied().unwrap_or_default();
         println!(
-            "CPU={} MEMORY={} RECEIVE={} TRANSMIT={} APPS={} VOLUMES={} CORES={}",
+            "CPU={} MEMORY={} RECEIVE={} TRANSMIT={} DISK_READ={} DISK_WRITE={} INTERFACES={} APPS={} VOLUMES={} CORES={}",
             metrics::percentage(sample.cpu),
             metrics::percentage(sample.memory),
             metrics::transfer(sample.receive),
             metrics::transfer(sample.transmit),
+            metrics::transfer(sample.disk_read),
+            metrics::transfer(sample.disk_write),
+            state.interfaces.len(),
             state.processes.len(),
             state.volumes.len(),
             state.cores.len()

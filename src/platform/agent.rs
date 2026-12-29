@@ -45,7 +45,7 @@ pub fn run(store: Store) -> Result<()> {
     let (request, jobs) = mpsc::sync_channel::<Preferences>(0);
     let (result, inbox) = mpsc::sync_channel(1);
     let sampler_store = store.clone();
-    std::thread::Builder::new()
+    let sampler = std::thread::Builder::new()
         .name("status-sampling".into())
         .spawn(move || {
             let Ok(mut collector) = Collector::new() else {
@@ -53,9 +53,15 @@ pub fn run(store: Store) -> Result<()> {
             };
             let mut last_lease = None::<Instant>;
             let mut preferences = sampler_store.preferences();
-            let mut next_sample = Instant::now();
+            let mut next_status = Instant::now();
             let mut was_paused = false;
+            let mut history = crate::metrics_history::History::load(&sampler_store);
+            let mut last_recorded = None;
+            let mut last_saved = Instant::now();
             loop {
+                if samples.quit.load(Ordering::Acquire) {
+                    break;
+                }
                 match jobs.recv_timeout(Duration::from_secs(1)) {
                     Ok(current) => preferences = current,
                     Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -68,16 +74,7 @@ pub fn run(store: Store) -> Result<()> {
                     last_lease = Some(Instant::now());
                 }
                 let paused = super::monitor_link::paused(&sampler_store);
-                let (panel, ranking) = samples.requests();
-                if !panel && !paused && !was_paused && Instant::now() < next_sample {
-                    continue;
-                }
-                next_sample =
-                    Instant::now() + Duration::from_secs_f64(preferences.interval.clamp(1., 10.));
-                let hardware = panel
-                    || preferences.metrics.iter().any(|metric| {
-                        matches!(metric, Metric::Gpu | Metric::Temperature | Metric::Fan)
-                    });
+                let (_, ranking) = samples.requests();
                 let snapshot = if paused {
                     was_paused = true;
                     samples
@@ -89,12 +86,30 @@ pub fn run(store: Store) -> Result<()> {
                     if std::mem::take(&mut was_paused) {
                         collector.reset();
                     }
-                    let snapshot = collector.poll(ranking, hardware).clone();
+                    let mut snapshot = collector.poll(ranking, true).clone();
+                    if let Some(point) = snapshot.history.back()
+                        && last_recorded != Some(point.timestamp)
+                    {
+                        history.record(*point);
+                        last_recorded = Some(point.timestamp);
+                    }
+                    if last_saved.elapsed() >= Duration::from_secs(60) && !sampler_store.preview {
+                        if let Err(error) = history.save(&sampler_store) {
+                            eprintln!("无法保存监控趋势 · {error:#}");
+                        }
+                        last_saved = Instant::now();
+                    }
+                    snapshot.minute_history = history.readings();
                     if let Ok(mut value) = samples.snapshot.lock() {
                         *value = snapshot.clone();
                     }
                     snapshot
                 };
+                if !paused && Instant::now() < next_status {
+                    continue;
+                }
+                next_status =
+                    Instant::now() + Duration::from_secs_f64(preferences.interval.clamp(1., 10.));
                 if matches!(
                     result.try_send(status_parts(
                         &preferences,
@@ -106,6 +121,9 @@ pub fn run(store: Store) -> Result<()> {
                 ) {
                     break;
                 }
+            }
+            if !sampler_store.preview {
+                let _ = history.save(&sampler_store);
             }
         })?;
 
@@ -137,6 +155,7 @@ pub fn run(store: Store) -> Result<()> {
         next: RefCell::new(None),
         panel: RefCell::new(None),
         updates: RefCell::new(None),
+        sampler: RefCell::new(Some(sampler)),
     });
     // NSObject initializes the Rust-defined instance before AppKit callbacks.
     let controller: Retained<Agent> = unsafe { objc2::msg_send![super(controller), init] };
@@ -156,6 +175,7 @@ pub fn run(store: Store) -> Result<()> {
     app.run();
     timer.invalidate();
     controller.close_panel();
+    controller.flush_history();
     Ok(())
 }
 
@@ -171,6 +191,7 @@ struct AgentState {
     panel: RefCell<Option<Child>>,
     updates: RefCell<Option<Retained<NSMenuItem>>>,
     mouse: RefCell<Option<super::mouse::Driver>>,
+    sampler: RefCell<Option<std::thread::JoinHandle<()>>>,
 }
 
 define_class!(
@@ -382,7 +403,15 @@ impl Agent {
         );
     }
 
+    fn flush_history(&self) {
+        self.ivars().telemetry.quit.store(true, Ordering::Release);
+        if let Some(sampler) = self.ivars().sampler.take() {
+            let _ = sampler.join();
+        }
+    }
+
     fn stop_agent(&self) {
+        self.flush_history();
         self.close_panel();
         self.ivars().mouse.take();
         super::system::quit_main_windows();
