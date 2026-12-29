@@ -144,6 +144,7 @@ struct Control {
     sampled: Instant,
     last_target: f64,
     cooling_since: Option<Instant>,
+    fallback: Option<&'static str>,
 }
 
 impl Control {
@@ -156,6 +157,7 @@ impl Control {
             sampled: Instant::now(),
             last_target: 0.,
             cooling_since: None,
+            fallback: None,
         };
         state.restore();
         ensure!(!state.restoring, "automatic fan mode could not be verified");
@@ -177,8 +179,9 @@ impl Control {
                     Some(FanRequest::Fixed(_)) => "fixed".into(),
                     _ => "system".into(),
                 };
+                let fallback = self.fallback.unwrap_or("none");
                 Ok(format!(
-                    "mode={control} rpm={rpm:.0} target={target:.0} strategy={strategy}"
+                    "mode={control} rpm={rpm:.0} target={target:.0} strategy={strategy} fallback={fallback}"
                 ))
             }
             FanCommand::Set(request) => self.apply(request),
@@ -197,6 +200,7 @@ impl Control {
 
     fn apply(&mut self, request: FanRequest) -> Result<String> {
         if request == FanRequest::Automatic {
+            self.fallback = None;
             self.restore();
             ensure!(!self.restoring, "正在重试恢复系统控制");
             return Ok("已恢复系统自动控制".into());
@@ -225,6 +229,7 @@ impl Control {
         }
         result?;
         self.restoring = false;
+        self.fallback = None;
         self.last_target = target;
         self.cooling_since = None;
         self.sampled = Instant::now();
@@ -315,16 +320,23 @@ impl Control {
             return;
         };
         if Instant::now() >= deadline {
+            self.fallback = Some("lease-expired");
             self.restore();
         } else if self.sampled.elapsed() >= Duration::from_secs(1) {
             let now = Instant::now();
             let interval = now - self.sampled;
             self.sampled = now;
-            let Ok((temperature, minimum, maximum)) = self.conditions() else {
-                self.restore();
-                return;
+            let (temperature, minimum, maximum) = match self.conditions() {
+                Ok(values) => values,
+                Err(error) => {
+                    eprintln!("Restoring automatic fan control: {error:#}");
+                    self.fallback = Some("thermal-or-sensor");
+                    self.restore();
+                    return;
+                }
             };
             let Ok(target) = target(request, temperature, minimum, maximum) else {
+                self.fallback = Some("invalid-target");
                 self.restore();
                 return;
             };
@@ -334,6 +346,7 @@ impl Control {
                     .number(*b"F0Ac")
                     .is_some_and(|rpm| rpm.is_finite() && rpm >= 100.)
             {
+                self.fallback = Some("firmware-mode-or-rpm");
                 self.restore();
                 return;
             }
@@ -359,13 +372,24 @@ impl Control {
             .clamp(minimum, maximum);
             if (next - self.last_target).abs() >= 1. {
                 let _ = self.hardware.set(TARGET, next);
-                if self
-                    .hardware
-                    .number(TARGET)
-                    .is_some_and(|value| (value - next).abs() <= 2.)
-                {
+                let mut applied = false;
+                for attempt in 0..5 {
+                    if attempt != 0 {
+                        thread::sleep(Duration::from_millis(75));
+                    }
+                    if self
+                        .hardware
+                        .number(TARGET)
+                        .is_some_and(|value| (value - next).abs() <= 2.)
+                    {
+                        applied = true;
+                        break;
+                    }
+                }
+                if applied {
                     self.last_target = next;
                 } else {
+                    self.fallback = Some("target-unconfirmed");
                     self.restore();
                 }
             }

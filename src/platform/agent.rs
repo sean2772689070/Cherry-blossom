@@ -51,7 +51,6 @@ pub fn run(store: Store) -> Result<()> {
             let Ok(mut collector) = Collector::new() else {
                 return;
             };
-            let mut last_lease = None::<Instant>;
             let mut preferences = sampler_store.preferences();
             let mut next_status = Instant::now();
             let mut was_paused = false;
@@ -66,12 +65,6 @@ pub fn run(store: Store) -> Result<()> {
                     Ok(current) => preferences = current,
                     Err(mpsc::RecvTimeoutError::Timeout) => (),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                if !sampler_store.preview
-                    && last_lease.is_none_or(|last| last.elapsed() >= Duration::from_secs(5))
-                {
-                    super::hardware::renew(&sampler_store);
-                    last_lease = Some(Instant::now());
                 }
                 let paused = super::monitor_link::paused(&sampler_store);
                 let (_, ranking) = samples.requests();
@@ -126,6 +119,19 @@ pub fn run(store: Store) -> Result<()> {
                 let _ = history.save(&sampler_store);
             }
         })?;
+
+    if !store.preview {
+        let renew_store = store.clone();
+        let state = telemetry.clone();
+        std::thread::Builder::new()
+            .name("fan-lease".into())
+            .spawn(move || {
+                while !state.quit.load(Ordering::Acquire) {
+                    super::hardware::renew(&renew_store);
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            })?;
+    }
 
     if !store.preview {
         let store = store.clone();

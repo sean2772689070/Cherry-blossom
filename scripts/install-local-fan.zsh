@@ -49,22 +49,49 @@ old_stopped=false
 new_staged=false
 existing_stopped=false
 committed=false
+wait_unloaded() {
+  local label="$1"
+  for attempt in {1..30}; do
+    if ! /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+      return 0
+    fi
+    /bin/sleep 0.2
+  done
+  return 1
+}
+
+bootstrap() {
+  local label="$1" plist="$2" error
+  for attempt in {1..15}; do
+    if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+      return 0
+    fi
+    if error="$(/bin/launchctl bootstrap system "$plist" 2>&1)"; then
+      return 0
+    fi
+    /bin/sleep 0.3
+  done
+  print -u2 -- "$error"
+  return 1
+}
+
 rollback() {
   if [[ "$committed" == false ]]; then
     if [[ "$new_staged" == true ]]; then
       /bin/launchctl bootout "system/$new_label" 2>/dev/null || true
+      wait_unloaded "$new_label" || true
       [[ ! -e "$new_plist" ]] || /bin/mv "$new_plist" "$backup/failed.plist"
       [[ ! -e "$new_executable" ]] || /bin/mv "$new_executable" "$backup/failed-helper"
     fi
     [[ ! -e "$backup/previous-helper" ]] || /bin/mv "$backup/previous-helper" "$new_executable"
     [[ ! -e "$backup/previous.plist" ]] || /bin/mv "$backup/previous.plist" "$new_plist"
     if [[ "$existing_stopped" == true && -f "$new_plist" ]]; then
-      /bin/launchctl bootstrap system "$new_plist" || true
+      bootstrap "$new_label" "$new_plist" || true
     fi
     [[ ! -e "$backup/$old_label" ]] || /bin/mv "$backup/$old_label" "$old_executable"
     [[ ! -e "$backup/$old_label.plist" ]] || /bin/mv "$backup/$old_label.plist" "$old_plist"
     if [[ "$old_stopped" == true && -f "$old_plist" ]]; then
-      /bin/launchctl bootstrap system "$old_plist" || true
+      bootstrap "$old_label" "$old_plist" || true
     fi
   fi
 }
@@ -76,6 +103,7 @@ if [[ -e "$old_plist" ]]; then
   if /bin/launchctl print "system/$old_label" >/dev/null 2>&1; then
     /bin/launchctl bootout "system/$old_label"
     old_stopped=true
+    wait_unloaded "$old_label"
   fi
   /bin/mv "$old_plist" "$backup/$old_label.plist"
 fi
@@ -86,9 +114,10 @@ fi
 
 if [[ -e "$new_plist" ]]; then
   /usr/bin/codesign --verify --strict -R="$requirement" "$new_executable"
+  existing_stopped=true
   if /bin/launchctl print "system/$new_label" >/dev/null 2>&1; then
     /bin/launchctl bootout "system/$new_label"
-    existing_stopped=true
+    wait_unloaded "$new_label"
   fi
   /bin/mv "$new_plist" "$backup/previous.plist"
   /bin/mv "$new_executable" "$backup/previous-helper"
@@ -99,10 +128,13 @@ new_staged=true
 /usr/bin/codesign --verify --strict -R="$requirement" "$new_executable"
 /usr/bin/install -o root -g wheel -m 644 "$backup/new.plist" "$new_plist"
 /bin/launchctl enable "system/$new_label"
-/bin/launchctl bootstrap system "$new_plist"
+bootstrap "$new_label" "$new_plist"
 for attempt in {1..30}; do
   if [[ -S "/var/run/$new_label.sock" ]]; then
-    /bin/launchctl print "system/$new_label" >/dev/null
+    if ! /bin/launchctl print "system/$new_label" | /usr/bin/grep -q 'pid ='; then
+      /bin/sleep 0.3
+      continue
+    fi
     committed=true
     print "Installed $new_label. Rollback files · $backup"
     exit 0
