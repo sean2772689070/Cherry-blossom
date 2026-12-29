@@ -202,6 +202,16 @@ define_class!(
             }
             let preferences = state.store.preferences();
             if !state.store.preview {
+                for permission in state.telemetry.take_mouse_permissions() {
+                    match permission {
+                        super::monitor_link::MousePermission::Accessibility => {
+                            super::mouse::prompt_accessibility();
+                        }
+                        super::monitor_link::MousePermission::InputMonitoring => {
+                            super::mouse::prompt_hid();
+                        }
+                    }
+                }
                 self.refresh_mouse(&preferences);
             }
             if state.next.borrow().is_some_and(|next| next > Instant::now()) { return; }
@@ -403,8 +413,6 @@ pub fn launch_feature(store: &Store, feature: &str, arguments: &[String]) -> Res
     let host = if let Some(app) = app {
         if feature == "--panel" {
             app.join("Contents/Library/CherryPanel.app/Contents/MacOS/CherryPanel")
-        } else if matches!(feature, "--mouse-permission" | "--mouse-hid-permission") {
-            app.join("Contents/Library/LoginItems/CherryMonitor.app/Contents/MacOS/CherryMonitor")
         } else {
             app.join("Contents/MacOS/CherryBlossom")
         }

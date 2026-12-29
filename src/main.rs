@@ -67,14 +67,15 @@ fn run() -> Result<()> {
             );
             return Ok(());
         }
-        Some("--mouse-permission") => {
-            anyhow::ensure!(!preview, "预览模式下不请求系统授权");
-            println!("ACCESSIBILITY={}", platform::mouse::prompt_accessibility());
-            return Ok(());
-        }
-        Some("--mouse-hid-permission") => {
-            anyhow::ensure!(!preview, "预览模式下不请求系统授权");
-            println!("INPUT_MONITORING={}", platform::mouse::prompt_hid());
+        Some("--mouse-permission" | "--mouse-hid-permission") => {
+            use platform::monitor_link::{MousePermission, request_mouse_permission};
+            let permission = if flags[0] == "--mouse-permission" {
+                MousePermission::Accessibility
+            } else {
+                MousePermission::InputMonitoring
+            };
+            request_mouse_permission(&store, permission)?;
+            println!("已向菜单栏组件提交系统授权请求");
             return Ok(());
         }
         Some("--mouse-windows") => {

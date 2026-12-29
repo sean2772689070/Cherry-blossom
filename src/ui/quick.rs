@@ -348,15 +348,11 @@ impl QuickPanel {
                             .flex()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("show-memory")
-                                    .flex_1()
-                                    .min_w_0()
+                                reading("内存占用", ram, sample.memory, accent, theme)
                                     .cursor_pointer()
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.select(Tab::Memory, cx)),
-                                    )
-                                    .child(reading("内存占用", ram, sample.memory, accent, theme)),
+                                    ),
                             )
                             .child(reading(
                                 "内置盘可用",
@@ -370,35 +366,6 @@ impl QuickPanel {
                                 theme,
                             )),
                     ),
-            )
-            .when(
-                self.snapshot
-                    .volumes
-                    .iter()
-                    .any(|v| v.mount.starts_with("/Volumes")),
-                |section| {
-                    section.child(
-                        panel_group(theme).children(
-                            self.snapshot
-                                .volumes
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, v)| v.mount.starts_with("/Volumes"))
-                                .map(|(index, volume)| {
-                                    metric(
-                                        ("external", index),
-                                        &volume.name,
-                                        format!(
-                                            "{} / {}",
-                                            metrics::capacity(volume.available),
-                                            metrics::capacity(volume.capacity)
-                                        ),
-                                        theme,
-                                    )
-                                }),
-                        ),
-                    )
-                },
             )
             .child(
                 panel_group(theme)
@@ -527,6 +494,35 @@ impl QuickPanel {
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| this.change_pause(cx))),
                     ),
+            )
+            .when(
+                self.snapshot
+                    .volumes
+                    .iter()
+                    .any(|v| v.mount.starts_with("/Volumes")),
+                |section| {
+                    section.child(
+                        panel_group(theme).children(
+                            self.snapshot
+                                .volumes
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, v)| v.mount.starts_with("/Volumes"))
+                                .map(|(index, volume)| {
+                                    metric(
+                                        ("external", index),
+                                        &volume.name,
+                                        format!(
+                                            "{} / {}",
+                                            metrics::capacity(volume.available),
+                                            metrics::capacity(volume.capacity)
+                                        ),
+                                        theme,
+                                    )
+                                }),
+                        ),
+                    )
+                },
             )
     }
 
@@ -884,7 +880,7 @@ impl Render for QuickPanel {
                                 .flex_1()
                                 .on_click(cx.listener(move |this, _, _, cx| this.select(tab, cx)));
                             if tab == self.tab {
-                                button.secondary()
+                                button.outline()
                             } else {
                                 button.ghost()
                             }
@@ -934,9 +930,16 @@ fn panel_accent(theme: &Theme) -> Hsla {
     rgb(if theme.is_dark() { 0x77ddca } else { 0x08756a }).into()
 }
 
-fn reading(title: &str, value: String, ratio: Option<f64>, accent: Hsla, theme: &Theme) -> Div {
+fn reading(
+    title: &'static str,
+    value: String,
+    ratio: Option<f64>,
+    accent: Hsla,
+    theme: &Theme,
+) -> Stateful<Div> {
     let tint = if theme.is_dark() { 0x1b3338 } else { 0xe8f4f1 };
     div()
+        .id(title)
         .flex_1()
         .min_w_0()
         .flex()
@@ -970,8 +973,9 @@ fn reading(title: &str, value: String, ratio: Option<f64>, accent: Hsla, theme: 
         )
 }
 
-fn thermal_reading(title: &str, value: String, theme: &Theme) -> Div {
+fn thermal_reading(title: &'static str, value: String, theme: &Theme) -> Stateful<Div> {
     div()
+        .id(title)
         .flex_1()
         .flex()
         .flex_col()

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,6 +20,30 @@ use crate::{metrics::Snapshot, store::Store};
 pub(super) const SNAPSHOT: u8 = b'S';
 pub(super) const MEMORY: u8 = b'M';
 pub(super) const QUIT: u8 = b'Q';
+const ACCESSIBILITY: u8 = b'A';
+const INPUT_MONITORING: u8 = b'I';
+
+#[derive(Clone, Copy)]
+pub enum MousePermission {
+    Accessibility,
+    InputMonitoring,
+}
+
+impl MousePermission {
+    fn command(self) -> u8 {
+        match self {
+            Self::Accessibility => ACCESSIBILITY,
+            Self::InputMonitoring => INPUT_MONITORING,
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Accessibility => 1,
+            Self::InputMonitoring => 2,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Shared {
@@ -27,9 +51,20 @@ pub(super) struct Shared {
     last_panel: Mutex<Option<Instant>>,
     last_memory: Mutex<Option<Instant>>,
     pub quit: AtomicBool,
+    mouse_permission: AtomicU8,
 }
 
 impl Shared {
+    pub fn take_mouse_permissions(&self) -> impl Iterator<Item = MousePermission> {
+        let pending = self.mouse_permission.swap(0, Ordering::AcqRel);
+        [
+            MousePermission::Accessibility,
+            MousePermission::InputMonitoring,
+        ]
+        .into_iter()
+        .filter(move |permission| pending & permission.bit() != 0)
+    }
+
     pub fn requests(&self) -> (bool, bool) {
         let recent = |time: &Mutex<Option<Instant>>| {
             time.lock()
@@ -88,6 +123,17 @@ impl Endpoint {
                             shared.quit.store(true, Ordering::Release);
                             let _ = socket.write_all(b"ok");
                         }
+                        ACCESSIBILITY | INPUT_MONITORING => {
+                            let permission = if byte[0] == ACCESSIBILITY {
+                                MousePermission::Accessibility
+                            } else {
+                                MousePermission::InputMonitoring
+                            };
+                            shared
+                                .mouse_permission
+                                .fetch_or(permission.bit(), Ordering::Release);
+                            let _ = socket.write_all(b"ok");
+                        }
                         _ => {}
                     }
                 }
@@ -110,9 +156,18 @@ pub fn ready_snapshot(store: &Store, ranking: bool) -> Result<Snapshot> {
 }
 
 pub fn quit(store: &Store) -> Result<()> {
+    acknowledge(store, QUIT)
+}
+
+pub fn request_mouse_permission(store: &Store, permission: MousePermission) -> Result<()> {
+    ensure!(!store.preview, "预览模式下不请求系统授权");
+    acknowledge(store, permission.command())
+}
+
+fn acknowledge(store: &Store, request: u8) -> Result<()> {
     let mut response = [0; 2];
-    connect(store, QUIT)?.read_exact(&mut response)?;
-    ensure!(&response == b"ok", "监控后台没有确认退出");
+    connect(store, request)?.read_exact(&mut response)?;
+    ensure!(&response == b"ok", "菜单栏组件没有确认请求");
     Ok(())
 }
 

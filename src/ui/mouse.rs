@@ -18,7 +18,7 @@ use gpui_kit::{
 
 use crate::{
     platform::{
-        agent,
+        monitor_link::{self, MousePermission},
         mouse::{
             self, RecordKind, Recording, Runtime,
             config::{Action, AppProfile, Binding, Direction, SystemAction, Trigger},
@@ -349,13 +349,13 @@ impl MousePage {
     }
 
     fn permission(&mut self, hid: bool, cx: &mut Context<Self>) {
-        let (flag, name) = if hid {
-            ("--mouse-hid-permission", "输入监控")
+        let (permission, name) = if hid {
+            (MousePermission::InputMonitoring, "输入监控")
         } else {
-            ("--mouse-permission", "辅助功能")
+            (MousePermission::Accessibility, "辅助功能")
         };
-        match agent::launch_feature(&self.store, flag, &[]) {
-            Ok(_) => {
+        match monitor_link::request_mouse_permission(&self.store, permission) {
+            Ok(()) => {
                 self.message = Some(format!("在 macOS {name}列表中启用 Cherry blossom 菜单栏。"));
             }
             Err(error) => self.message = Some(format!("{error:#}")),
