@@ -1,3 +1,4 @@
+mod fans;
 mod monitor;
 mod mouse;
 mod quick;
@@ -109,10 +110,7 @@ impl Page {
     }
 
     pub fn monitors(self) -> bool {
-        matches!(
-            self,
-            Self::Overview | Self::Processes | Self::Hardware | Self::Fans
-        )
+        matches!(self, Self::Overview | Self::Processes | Self::Hardware)
     }
 }
 
@@ -259,6 +257,7 @@ struct Shell {
     page: Page,
     monitor: Entity<Monitor>,
     mouse: Option<Entity<mouse::MousePage>>,
+    fans: Option<Entity<fans::FansPage>>,
     store: Store,
     workspace: Entity<Workspace>,
 }
@@ -276,6 +275,8 @@ impl Shell {
         let monitor = cx.new(|cx| Monitor::new(page, window, cx));
         let mouse = (page == Page::Mouse)
             .then(|| cx.new(|cx| mouse::MousePage::new(store.clone(), window, cx)));
+        let fans = (page == Page::Fans)
+            .then(|| cx.new(|cx| fans::FansPage::new(store.clone(), window, cx)));
         let shell_store = store.clone();
         let workspace = cx.new(|cx| Workspace::new(store.clone(), page, navigation, window, cx));
         cx.observe_window_appearance(window, |_, window, cx| {
@@ -289,9 +290,9 @@ impl Shell {
                     .background_executor()
                     .spawn(async move { store.migrate() })
                     .await;
-                let _ = cx.update(|window, cx| {
+                let _ = cx.update(|_, cx| {
                     workspace_for_migration.update(cx, |workspace, cx| {
-                        workspace.migration_completed(migration, window, cx);
+                        workspace.migration_completed(migration, cx);
                     })
                 });
             })
@@ -302,6 +303,7 @@ impl Shell {
             page,
             monitor,
             mouse,
+            fans,
             store: shell_store,
             workspace,
         }
@@ -314,6 +316,8 @@ impl Shell {
         self.page = page;
         self.mouse = (page == Page::Mouse)
             .then(|| cx.new(|cx| mouse::MousePage::new(self.store.clone(), window, cx)));
+        self.fans = (page == Page::Fans)
+            .then(|| cx.new(|cx| fans::FansPage::new(self.store.clone(), window, cx)));
         self.monitor
             .update(cx, |monitor, cx| monitor.navigate(page, window, cx));
         self.workspace
@@ -378,11 +382,13 @@ impl Render for Shell {
                 .h_full()
                 .overflow_hidden()
                 .when_else(
-                    self.page.monitors() && self.page != Page::Fans,
+                    self.page.monitors(),
                     |content| content.child(self.monitor.clone()),
                     |content| {
                         if let Some(mouse) = &self.mouse {
                             content.child(mouse.clone())
+                        } else if let Some(fans) = &self.fans {
+                            content.child(fans.clone())
                         } else {
                             content.child(self.workspace.clone())
                         }

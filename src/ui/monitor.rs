@@ -55,7 +55,7 @@ impl Monitor {
     }
 
     fn schedule(&mut self, visible: bool, window: &Window, cx: &Context<Self>) {
-        if !visible || !self.page.monitors() || self.page == Page::Fans {
+        if !visible || !self.page.monitors() {
             self.sampling.take();
             return;
         }
@@ -109,90 +109,277 @@ impl Monitor {
         cx.notify();
     }
 
-    fn overview(&self, window: &Window, theme: &Theme) -> impl IntoElement {
-        let sample = self.snapshot.history.back().copied().unwrap_or_default();
-        let accent = petal(theme);
-        let cool = rgb(if theme.is_dark() { 0x86b7f3 } else { 0x275b9a }).into();
-        let mint = rgb(if theme.is_dark() { 0x69d7c8 } else { 0x187366 }).into();
-        let up = rgb(if theme.is_dark() { 0xe7b375 } else { 0x986024 }).into();
-        let peak = self.snapshot.history.iter().fold(1024_f64, |peak, point| {
-            peak.max(point.receive.unwrap_or_default())
-                .max(point.transmit.unwrap_or_default())
-        });
-        let cpu = metrics::percentage(sample.cpu);
-        let memory = metrics::percentage(sample.memory);
-        let ram = if self.snapshot.memory_total == 0 {
-            "正在读取容量".into()
+    fn overview(&self, theme: &Theme) -> impl IntoElement {
+        let snapshot = &self.snapshot;
+        let sample = snapshot.history.back().copied().unwrap_or_default();
+        let colors = MonitorColors::new(theme);
+        let memory_caption = snapshot
+            .memory_details
+            .map(|details| format!("压力 {}", details.pressure_text()))
+            .unwrap_or_else(|| "内存占用".into());
+        let signals = [
+            (
+                "cpu",
+                "处理器",
+                sample.cpu,
+                "CPU 使用率".to_owned(),
+                colors.cpu,
+                (|p: &Reading| p.cpu) as Signal,
+            ),
+            (
+                "gpu",
+                "图形",
+                sample.gpu,
+                "GPU 使用率".to_owned(),
+                colors.gpu,
+                (|p: &Reading| p.gpu) as Signal,
+            ),
+            (
+                "memory",
+                "内存",
+                sample.memory,
+                memory_caption,
+                colors.memory,
+                (|p: &Reading| p.memory) as Signal,
+            ),
+        ];
+        let summary = panel(theme)
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new("系统负载").font_weight(FontWeight::SEMIBOLD))
+                    .child(note("最近 90 次采样", theme)),
+            )
+            .child(div().flex().gap_3().children(signals.map(
+                |(id, name, value, caption, color, history)| {
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(color.opacity(0.08))
+                        .child(note(name, theme))
+                        .child(
+                            Label::new(metrics::percentage(value))
+                                .text_2xl()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            div()
+                                .h(px(40.))
+                                .child(chart(snapshot, id, name, history, color, 100.)),
+                        )
+                        .child(note(caption, theme))
+                },
+            )));
+        let network = panel(theme)
+            .child(Label::new("网络吞吐").font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div().flex().gap_4().children(
+                    [
+                        (
+                            "rx-history",
+                            "下载",
+                            sample.receive,
+                            (|p: &Reading| p.receive) as Signal,
+                            colors.network,
+                        ),
+                        (
+                            "tx-history",
+                            "上传",
+                            sample.transmit,
+                            (|p: &Reading| p.transmit) as Signal,
+                            colors.gpu,
+                        ),
+                    ]
+                    .map(|(id, title, value, history, color)| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(rate(title, value, color, theme))
+                            .child(div().h(px(32.)).child(chart(
+                                snapshot,
+                                id,
+                                title,
+                                history,
+                                color,
+                                snapshot.network_peak(),
+                            )))
+                    }),
+                ),
+            );
+        let swap = swap_label(snapshot);
+        let ram = if snapshot.memory_total == 0 {
+            "—".into()
         } else {
             format!(
                 "{} / {}",
-                metrics::capacity(self.snapshot.memory_used),
-                metrics::capacity(self.snapshot.memory_total)
+                metrics::capacity(snapshot.memory_used),
+                metrics::capacity(snapshot.memory_total)
             )
         };
-        let chart = |id, title, value, color, maximum| {
-            chart(&self.snapshot, id, title, value, color, maximum)
-        };
-
-        let processor = metric_tile("cpu", "处理器", cpu, "系统 CPU 使用率", accent, theme).child(
-            div().h_24().child(chart(
-                "cpu-history",
-                "处理器趋势",
-                |sample: &Reading| sample.cpu,
-                accent,
-                100.,
-            )),
+        let disk = snapshot
+            .system_volume()
+            .map_or_else(|| "—".into(), |disk| metrics::capacity(disk.available));
+        let summary_strip = div().flex().gap_4().px_2().py_1().children(
+            [("内存用量", ram), ("交换空间", swap), ("内置盘可用", disk)].map(|(title, value)| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(note(title, theme))
+                    .child(
+                        Label::new(value)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_sm()
+                            .truncate(),
+                    )
+            }),
         );
-        let memory = metric_tile("memory", "内存", memory, &ram, cool, theme).child(
-            div().h_24().child(chart(
-                "memory-history",
-                "内存趋势",
-                |sample| sample.memory,
-                cool,
-                100.,
-            )),
-        );
-        let network = tile(theme)
-            .id("network-tile")
-            .flex_1()
-            .min_w_0()
-            .child(note("网络吞吐", theme))
-            .child(rate("下载", sample.receive, mint, theme))
-            .child(div().h_10().child(chart(
-                "rx-history",
-                "网络下载趋势",
-                |sample| sample.receive,
-                mint,
-                peak,
-            )))
-            .child(rate("上传", sample.transmit, up, theme))
-            .child(div().h_10().child(chart(
-                "tx-history",
-                "网络上传趋势",
-                |sample| sample.transmit,
-                up,
-                peak,
-            )));
-
-        let wide = window.viewport_size().width >= px(1000.);
-        let meters = div().flex().gap_3().child(processor).child(memory);
-        let stack = div().flex().flex_col().gap_3().flex_shrink_0();
-        if wide {
-            stack.child(meters.child(network))
-        } else {
-            stack.child(meters).child(network)
-        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(summary)
+            .child(network)
+            .child(summary_strip)
     }
 
-    fn hardware(&self, theme: &Theme) -> impl IntoElement {
-        let hardware = &self.snapshot.hardware;
-        let rows = hardware.fans.iter().enumerate().map(|(index, rpm)| {
-            detail(
-                &format!("风扇 {}", index + 1),
-                &format!("{rpm:.0} RPM"),
-                theme,
+    fn hardware(&self, window: &Window, theme: &Theme) -> impl IntoElement {
+        let snapshot = &self.snapshot;
+        let hardware = &snapshot.hardware;
+        let wide = window.viewport_size().width >= px(1080.);
+        let colors = MonitorColors::new(theme);
+        let thermal = panel(theme)
+            .flex_1()
+            .min_w_0()
+            .child(Label::new("散热与图形").font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Label::new(
+                            hardware
+                                .temperature
+                                .map_or_else(|| "—".into(), |value| format!("{value:.1} °C")),
+                        )
+                        .text_2xl()
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(note("CPU 温度", theme)),
             )
-        });
+            .child(div().h(px(55.)).child(chart(
+                snapshot,
+                "temperature",
+                "CPU 温度趋势",
+                |p| p.temperature,
+                colors.cpu,
+                100.,
+            )))
+            .child(detail(
+                "GPU 使用率",
+                &metrics::percentage(hardware.gpu),
+                theme,
+            ))
+            .when(hardware.fans.is_empty(), |this| {
+                this.child(note("当前没有可读的风扇转速", theme))
+            })
+            .children(hardware.fans.iter().enumerate().map(|(index, rpm)| {
+                detail(
+                    &format!("风扇 {}", index + 1),
+                    &format!("{rpm:.0} RPM"),
+                    theme,
+                )
+            }));
+        let cores = panel(theme)
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new("逐核负载").font_weight(FontWeight::SEMIBOLD))
+                    .when(!snapshot.cores.is_empty(), |row| {
+                        row.child(note(format!("{} 核", snapshot.cores.len()), theme))
+                    }),
+            )
+            .when(snapshot.cores.is_empty(), |section| {
+                section.child(note("正在读取处理器核心", theme))
+            })
+            .children(snapshot.cores.chunks(2).enumerate().map(|(row, cores)| {
+                div()
+                    .flex()
+                    .gap_3()
+                    .children(cores.iter().enumerate().map(|(column, usage)| {
+                        let index = row * 2 + column + 1;
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(note(format!("核心 {index}"), theme))
+                                    .child(Label::new(format!("{usage:.0}%")).text_sm()),
+                            )
+                            .child(meter(Some(f64::from(*usage)), colors.cpu))
+                    }))
+            }));
+        let storage = panel(theme)
+            .child(Label::new("磁盘容量").font_weight(FontWeight::SEMIBOLD))
+            .when(snapshot.volumes.is_empty(), |section| {
+                section.child(note("正在读取挂载卷", theme))
+            })
+            .children(snapshot.volumes.iter().map(|volume| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .py_2()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(Label::new(volume.name.clone()).font_weight(FontWeight::MEDIUM))
+                            .child(note(
+                                format!(
+                                    "{} 可用 / {}",
+                                    metrics::capacity(volume.available),
+                                    metrics::capacity(volume.capacity)
+                                ),
+                                theme,
+                            )),
+                    )
+                    .child(note(
+                        match volume.filesystem.as_str() {
+                            "" => volume.mount.display().to_string(),
+                            filesystem => format!("{} · {filesystem}", volume.mount.display()),
+                        },
+                        theme,
+                    ))
+                    .child(meter(volume.used_ratio(), colors.memory))
+            }));
         div()
             .id("hardware")
             .size_full()
@@ -201,53 +388,14 @@ impl Monitor {
             .gap_3()
             .overflow_y_scroll()
             .child(
-                tile(theme)
-                    .child(Label::new("图形与温度").font_weight(FontWeight::SEMIBOLD))
-                    .child(detail("GPU", &metrics::percentage(hardware.gpu), theme))
-                    .child(detail(
-                        "CPU 温度",
-                        &hardware
-                            .temperature
-                            .map_or_else(|| "不可用".into(), |value| format!("{value:.1} °C")),
-                        theme,
-                    ))
-                    .when(hardware.fans.is_empty(), |this| {
-                        this.child(note("当前设备没有可读的风扇转速", theme))
-                    })
-                    .children(rows),
+                div()
+                    .flex()
+                    .gap_3()
+                    .when(!wide, |row| row.flex_col())
+                    .child(thermal)
+                    .child(cores),
             )
-            .child(
-                tile(theme)
-                    .child(Label::new("处理器核心").font_weight(FontWeight::SEMIBOLD))
-                    .children(
-                        self.snapshot
-                            .cores
-                            .iter()
-                            .enumerate()
-                            .map(|(index, usage)| {
-                                detail(
-                                    &format!("核心 {}", index + 1),
-                                    &format!("{usage:.1}%"),
-                                    theme,
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                tile(theme)
-                    .child(Label::new("本机卷").font_weight(FontWeight::SEMIBOLD))
-                    .children(self.snapshot.volumes.iter().map(|volume| {
-                        detail(
-                            &format!("{} · {}", volume.name, volume.mount.display()),
-                            &format!(
-                                "{} 可用 / {}",
-                                metrics::capacity(volume.available),
-                                metrics::capacity(volume.capacity)
-                            ),
-                            theme,
-                        )
-                    })),
-            )
+            .child(storage)
     }
 }
 
@@ -286,39 +434,61 @@ impl Render for Monitor {
             .p_5()
             .child(header);
         content = match self.page {
-            Page::Hardware => content.child(div().flex_1().min_h_0().child(self.hardware(theme))),
+            Page::Hardware => {
+                content.child(div().flex_1().min_h_0().child(self.hardware(window, theme)))
+            }
             Page::Processes => content.child(div().flex_1().min_h_0().child(ranking())),
-            _ => content.child(self.overview(window, theme)).child(
+            _ => content.child(
                 div()
+                    .id("overview-content")
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_shrink_0()
-                            .px_4()
-                            .py_2()
-                            .child(Label::new("应用内存排行").font_weight(FontWeight::MEDIUM))
-                            .child(note(
-                                format!("{} 个应用", self.ranking.read(cx).delegate().0.len()),
-                                theme,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(ranking()),
+                            .flex_col()
+                            .gap_3()
+                            .child(self.overview(theme))
+                            .child(
+                                div()
+                                    .h(px(335.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_shrink_0()
+                                            .px_4()
+                                            .py_2()
+                                            .child(
+                                                Label::new("应用内存排行")
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(note(
+                                                format!(
+                                                    "{} 个应用",
+                                                    self.ranking.read(cx).delegate().0.len()
+                                                ),
+                                                theme,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .border_t_1()
+                                            .border_color(theme.border)
+                                            .child(ranking()),
+                                    ),
+                            ),
                     ),
             ),
         };
@@ -326,7 +496,7 @@ impl Render for Monitor {
     }
 }
 
-fn tile(theme: &Theme) -> Div {
+pub(super) fn panel(theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
@@ -338,26 +508,50 @@ fn tile(theme: &Theme) -> Div {
         .bg(theme.popover)
 }
 
-fn metric_tile(
-    id: &'static str,
-    title: &'static str,
-    value: String,
-    context: &str,
-    color: Hsla,
-    theme: &Theme,
-) -> Stateful<Div> {
-    tile(theme)
-        .id(id)
-        .flex_1()
-        .min_w_0()
-        .child(note(title, theme))
-        .child(
-            Label::new(value)
-                .text_3xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color),
+type Signal = fn(&Reading) -> Option<f64>;
+
+pub(super) struct MonitorColors {
+    pub cpu: Hsla,
+    pub gpu: Hsla,
+    pub memory: Hsla,
+    pub network: Hsla,
+}
+
+impl MonitorColors {
+    pub fn new(theme: &Theme) -> Self {
+        let color = |light, dark| rgb(if theme.is_dark() { dark } else { light }).into();
+        Self {
+            cpu: petal(theme),
+            gpu: color(0x315e9c, 0x9bbcff),
+            memory: color(0x127a65, 0x73d8bd),
+            network: color(0x886020, 0xeac182),
+        }
+    }
+}
+
+pub(super) fn swap_label(snapshot: &Snapshot) -> String {
+    if snapshot.memory_total == 0 {
+        "—".into()
+    } else if snapshot.swap_total == 0 {
+        "未分配".into()
+    } else {
+        format!(
+            "{} / {}",
+            metrics::capacity(snapshot.swap_used),
+            metrics::capacity(snapshot.swap_total)
         )
-        .child(note(context.to_owned(), theme))
+    }
+}
+
+pub(super) fn meter(percent: Option<f64>, color: Hsla) -> Div {
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .bg(color.opacity(0.16))
+        .child(div().h_full().rounded_full().bg(color).w(relative(
+            (percent.unwrap_or_default() / 100.).clamp(0., 1.) as f32,
+        )))
 }
 
 fn detail(title: &str, value: &str, theme: &Theme) -> Div {

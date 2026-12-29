@@ -165,39 +165,105 @@ fn send(command: FanCommand) -> anyhow::Result<String> {
     Ok(message)
 }
 
-pub fn register() -> anyhow::Result<String> {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSError, NSString};
+use objc2::{rc::Retained, runtime::AnyObject};
+use objc2_foundation::{NSError, NSString};
 
-    #[link(name = "ServiceManagement", kind = "framework")]
-    unsafe extern "C" {}
+#[link(name = "ServiceManagement", kind = "framework")]
+unsafe extern "C" {}
 
-    let executable = std::env::current_exe()?;
-    let plist = "local.sean.MiniCare.fan.plist";
-    let bundle = executable
-        .parent()
-        .and_then(std::path::Path::parent)
-        .ok_or_else(|| anyhow::anyhow!("无法定位应用包"))?;
-    anyhow::ensure!(
-        bundle.join("Library/LaunchDaemons").join(plist).is_file(),
-        "此构建未包含签名的风扇控制服务"
-    );
-    // ServiceManagement can only register the daemon plist from this app bundle.
-    unsafe {
-        let name = NSString::from_str(plist);
-        let service: Retained<AnyObject> = objc2::msg_send![
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FanMode {
+    Automatic,
+    Manual,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FanService {
+    Ready { mode: FanMode, rpm: Option<f64> },
+    NeedsApproval,
+    NeedsRegistration,
+    Starting,
+    Unavailable,
+}
+
+fn registration_service() -> Option<Retained<AnyObject>> {
+    let executable = std::env::current_exe().ok()?;
+    let contents = executable.ancestors().find(|path| {
+        path.file_name().is_some_and(|name| name == "Contents")
+            && path
+                .join("Library/LaunchDaemons/local.sean.MiniCare.fan.plist")
+                .is_file()
+    })?;
+    if !contents.join("Library/CherryFan").is_file() {
+        return None;
+    }
+    let name = NSString::from_str("local.sean.MiniCare.fan.plist");
+    Some(unsafe {
+        objc2::msg_send![
             objc2::class!(SMAppService), daemonServiceWithPlistName: &*name
-        ];
-        let status: isize = objc2::msg_send![&*service, status];
-        if status == 1 {
-            return Ok("风扇服务已启用".into());
+        ]
+    })
+}
+
+fn registration_status(service: &AnyObject) -> FanService {
+    let status: isize = unsafe { objc2::msg_send![service, status] };
+    match status {
+        0 => FanService::NeedsRegistration,
+        1 => FanService::Starting,
+        2 => FanService::NeedsApproval,
+        _ => FanService::Unavailable,
+    }
+}
+
+pub fn fan_service() -> FanService {
+    if let Ok(reply) = status() {
+        let mut parts = reply.split_ascii_whitespace();
+        let mode = match parts.next() {
+            Some("mode=auto") => FanMode::Automatic,
+            Some("mode=manual") => FanMode::Manual,
+            _ => FanMode::Unknown,
+        };
+        let rpm = parts
+            .next()
+            .and_then(|part| part.strip_prefix("rpm="))
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|rpm| (0.0..=30_000.).contains(rpm));
+        return FanService::Ready { mode, rpm };
+    }
+    registration_service().map_or(FanService::Unavailable, |service| {
+        registration_status(&service)
+    })
+}
+
+pub fn open_login_settings() {
+    unsafe {
+        let _: () = objc2::msg_send![objc2::class!(SMAppService), openSystemSettingsLoginItems];
+    }
+}
+
+pub fn register() -> anyhow::Result<String> {
+    // A system LaunchDaemon installed by an administrator can already serve the app.
+    if status().is_ok() {
+        return Ok("风扇服务已连接。可在风扇控制页查看当前模式。".into());
+    }
+    let service =
+        registration_service().ok_or_else(|| anyhow::anyhow!("此构建未包含签名的风扇控制服务"))?;
+    match registration_status(&service) {
+        FanService::NeedsApproval => {
+            open_login_settings();
+            return Ok("请在系统设置中允许风扇控制服务。".into());
         }
-        if status == 2 {
-            return Ok("风扇服务等待在系统设置中批准".into());
-        }
+        FanService::Starting => return Ok("风扇服务已注册，正在等待连接。".into()),
+        _ => {}
+    }
+    unsafe {
         let mut error: Option<Retained<NSError>> = None;
         let result: bool = objc2::msg_send![&*service, registerAndReturnError: &mut error];
+        if registration_status(&service) == FanService::NeedsApproval {
+            open_login_settings();
+            return Ok("请在系统设置中允许风扇控制服务。".into());
+        }
         anyhow::ensure!(
             result,
             "{}",
@@ -206,6 +272,6 @@ pub fn register() -> anyhow::Result<String> {
                 |error| error.localizedDescription().to_string()
             )
         );
-        Ok("风扇服务已提交注册。若系统要求，请在系统设置中批准。".into())
     }
+    Ok("已提交风扇服务注册，正在等待连接。".into())
 }

@@ -14,20 +14,25 @@ const RANKING_PERIOD: Duration = Duration::from_secs(4);
 const DEVICE_PERIOD: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct Reading {
     pub cpu: Option<f64>,
     pub memory: Option<f64>,
     pub receive: Option<f64>,
     pub transmit: Option<f64>,
     pub gpu: Option<f64>,
+    pub temperature: Option<f64>,
 }
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct Snapshot {
     pub history: VecDeque<Reading>,
     pub memory_used: u64,
     pub memory_total: u64,
     pub memory_details: Option<MemoryDetails>,
+    pub swap_used: u64,
+    pub swap_total: u64,
     pub cores: Vec<f32>,
     pub volumes: Vec<Volume>,
     pub processes: Vec<ProcessGroup>,
@@ -40,6 +45,34 @@ pub struct Volume {
     pub mount: PathBuf,
     pub available: u64,
     pub capacity: u64,
+    #[serde(default)]
+    pub filesystem: String,
+}
+
+impl Snapshot {
+    pub fn system_volume(&self) -> Option<&Volume> {
+        self.volumes
+            .iter()
+            .find(|volume| volume.mount == Path::new("/System/Volumes/Data"))
+            .or_else(|| {
+                self.volumes
+                    .iter()
+                    .find(|volume| volume.mount == Path::new("/"))
+            })
+    }
+
+    pub fn network_peak(&self) -> f64 {
+        self.history.iter().fold(1024_f64, |peak, point| {
+            peak.max(point.receive.unwrap_or_default())
+                .max(point.transmit.unwrap_or_default())
+        })
+    }
+}
+
+impl Volume {
+    pub fn used_ratio(&self) -> Option<f64> {
+        ratio(self.capacity.saturating_sub(self.available), self.capacity)
+    }
 }
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -174,6 +207,8 @@ impl Collector {
         self.snapshot.memory_used = self.system.used_memory();
         self.snapshot.memory_total = self.system.total_memory();
         self.snapshot.memory_details = memory_details();
+        self.snapshot.swap_used = self.system.used_swap();
+        self.snapshot.swap_total = self.system.total_swap();
         self.snapshot.cores = self.system.cpus().iter().map(sysinfo::Cpu::usage).collect();
 
         if include_processes
@@ -206,6 +241,7 @@ impl Collector {
                     mount: disk.mount_point().to_owned(),
                     available: disk.available_space(),
                     capacity: disk.total_space(),
+                    filesystem: disk.file_system().to_string_lossy().into_owned(),
                 })
                 .collect();
             if include_hardware {
@@ -221,6 +257,7 @@ impl Collector {
             receive: rates.map(|rate| rate.0),
             transmit: rates.map(|rate| rate.1),
             gpu: self.snapshot.hardware.gpu,
+            temperature: self.snapshot.hardware.temperature,
         });
         &self.snapshot
     }

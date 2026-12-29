@@ -29,7 +29,7 @@ use crate::{
         tools,
     },
     metrics,
-    platform::{self, agent, system},
+    platform::{agent, system},
     store::{Metric, Migration, Preferences, Store},
 };
 
@@ -82,9 +82,6 @@ enum Operation {
     FinderDirectory(PathBuf),
     FinderDelete(finder::PermanentDeletion),
     Login(bool),
-    RegisterFan,
-    FanStatus,
-    Fan(crate::platform::hardware::FanRequest),
 }
 
 impl Operation {
@@ -213,15 +210,6 @@ impl Operation {
                 ensure!(!store.preview, "预览模式下不注册登录项");
                 message(agent::launch_item(enable)?)
             }
-            Self::RegisterFan => {
-                ensure!(!store.preview, "预览模式下不注册风扇服务");
-                message(platform::hardware::register()?)
-            }
-            Self::FanStatus => message(platform::hardware::status()?),
-            Self::Fan(request) => {
-                ensure!(!store.preview, "预览模式下不写入风扇控制");
-                message(platform::hardware::request(request, store)?)
-            }
         }
     }
 }
@@ -264,8 +252,6 @@ pub struct Workspace {
     archive_volume: Entity<InputState>,
     archive_clean: bool,
     archive_aes: bool,
-    fan_start: Entity<InputState>,
-    fan_end: Entity<InputState>,
     argument: Entity<InputState>,
     min_size: Entity<InputState>,
     days: Entity<InputState>,
@@ -288,9 +274,7 @@ impl Workspace {
         });
         let archive_level = cx.new(|cx| InputState::new(window, cx).placeholder("压缩级别 0–9"));
         let archive_volume = cx.new(|cx| InputState::new(window, cx).placeholder("分卷 MiB"));
-        let fan_start = cx.new(|cx| InputState::new(window, cx).placeholder("提速温度 °C"));
-        let fan_end = cx.new(|cx| InputState::new(window, cx).placeholder("最高转速温度 °C"));
-        let argument = cx.new(|cx| InputState::new(window, cx).placeholder("工具@版本或固定转速"));
+        let argument = cx.new(|cx| InputState::new(window, cx).placeholder("工具@版本"));
         let min_size = cx.new(|cx| InputState::new(window, cx).placeholder("最小大小（MiB）"));
         let days = cx.new(|cx| InputState::new(window, cx).placeholder("至少多久未修改（天）"));
         let mut path = store.home.clone();
@@ -356,8 +340,6 @@ impl Workspace {
             archive_volume,
             archive_clean: true,
             archive_aes: true,
-            fan_start,
-            fan_end,
             argument,
             min_size,
             days,
@@ -366,28 +348,8 @@ impl Workspace {
         }
     }
 
-    pub fn migration_completed(
-        &mut self,
-        migration: Result<Migration>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn migration_completed(&mut self, migration: Result<Migration>, cx: &mut Context<Self>) {
         self.preferences = self.store.preferences();
-        let saved = self.store.data.join("previous-v1/fan.json");
-        if let Ok(config) = crate::store::read_json::<serde_json::Value>(&saved) {
-            for (field, state) in [("start", &self.fan_start), ("end", &self.fan_end)] {
-                if let Some(value) = config[field]
-                    .as_f64()
-                    .filter(|value| (30. ..=80.).contains(value))
-                {
-                    state.update(cx, |state, cx| {
-                        if state.value().is_empty() {
-                            state.set_value(format!("{value:.0}"), window, cx);
-                        }
-                    });
-                }
-            }
-        }
         self.migration = match migration {
             Ok(result) if !result.saved.is_empty() || !result.issues.is_empty() => Some(format!(
                 "已备份 {} 个旧记录文件，{} 项需核对",
@@ -1295,72 +1257,6 @@ impl Workspace {
                     }),
                 )
                 .child(location()),
-            Page::Fans => bar
-                .child(
-                    Button::new("fan-install")
-                        .label("注册控制服务")
-                        .disabled(busy || self.store.preview)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.launch(Operation::RegisterFan, window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("fan-auto")
-                        .label("恢复系统自动")
-                        .disabled(busy || self.store.preview)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.launch(
-                                Operation::Fan(platform::hardware::FanRequest::Automatic),
-                                window,
-                                cx,
-                            )
-                        })),
-                )
-                .child(Input::new(&self.argument).w(rems(13.)))
-                .child(
-                    Button::new("fan-fixed")
-                        .label("请求固定转速")
-                        .disabled(busy || self.store.preview)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Ok(rpm @ 1_000..=4_200) =
-                                this.argument.read(cx).value().parse::<u16>()
-                            {
-                                this.confirm(
-                                    Operation::Fan(platform::hardware::FanRequest::Fixed(rpm)),
-                                    "启用固定转速？",
-                                    "控制服务会在温度异常或控制失联后恢复系统自动模式。",
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                this.complain("输入 1000 至 4200 之间的整数转速", cx);
-                            }
-                        })),
-                )
-                .child(Button::new("fan-status").label("查看控制状态")
-                    .disabled(busy || self.store.preview)
-                    .on_click(cx.listener(|this, _, window, cx| this.launch(Operation::FanStatus, window, cx))))
-                .child(Input::new(&self.fan_start).w(rems(8.)))
-                .child(Input::new(&self.fan_end).w(rems(10.)))
-                .child(Button::new("fan-curve").label("启用温控曲线").disabled(busy || self.store.preview)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let start = this.fan_start.read(cx).value();
-                        let end = this.fan_end.read(cx).value();
-                        let start = if start.is_empty() { Some(50) } else { start.parse::<u8>().ok() };
-                        let end = if end.is_empty() { Some(75) } else { end.parse::<u8>().ok() };
-                        if let (Some(start @ 30..=70), Some(end @ 40..=80)) = (start, end)
-                            && end.saturating_sub(start) >= 10
-                        {
-                            this.confirm(
-                                Operation::Fan(platform::hardware::FanRequest::Curve { start, end }),
-                                "启用温控曲线？",
-                                &format!("{start} °C 开始提速，{end} °C 到达固件上限，最高 4200 RPM。"),
-                                window, cx,
-                            );
-                        } else {
-                            this.complain("温度须在 30 至 80 °C，两个阈值至少相差 10 °C", cx);
-                        }
-                    }))),
             _ => bar,
         };
         controls
@@ -1822,7 +1718,6 @@ fn empty_message(page: Page) -> &'static str {
         Page::Development => "检测工具链与终端实际使用的版本",
         Page::Archives => "选择归档查看内容，或选择文件创建压缩包",
         Page::Finder => "选择访达目录后可创建文件",
-        Page::Fans => "风扇写入由有权限的控制服务执行",
         _ => "暂无数据",
     }
 }

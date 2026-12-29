@@ -47,11 +47,11 @@ main.update({
 write("Contents/Info.plist", main)
 
 agent = bundle("Cherry blossom 菜单栏", "local.sean.MiniCare.monitor", "CherryMonitor")
-agent.update({"LSUIElement": True, "NSPrincipalClass": "NSApplication"})
+agent.update({"LSUIElement": True, "NSPrincipalClass": "NSApplication", "CFBundleIconFile": "CherryBlossom.icns"})
 write("Contents/Library/LoginItems/CherryMonitor.app/Contents/Info.plist", agent)
 
 panel = bundle("Cherry blossom 快速面板", "local.sean.MiniCare.panel", "CherryPanel")
-panel.update({"LSUIElement": True, "NSPrincipalClass": "NSApplication"})
+panel.update({"LSUIElement": True, "NSPrincipalClass": "NSApplication", "CFBundleIconFile": "CherryBlossom.icns"})
 write("Contents/Library/CherryPanel.app/Contents/Info.plist", panel)
 
 finder = bundle("Cherry blossom Finder", "local.sean.MiniCare.Finder", "CherryFinder", "XPC!")

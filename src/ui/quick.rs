@@ -22,7 +22,11 @@ use crate::{
     store::Store,
 };
 
-use super::{Close, REFRESH_INTERVAL, monitor::chart, note};
+use super::{
+    Close, REFRESH_INTERVAL,
+    monitor::{MonitorColors, chart, meter, swap_label},
+    note,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -291,30 +295,12 @@ impl QuickPanel {
     fn overview(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let sample = self.snapshot.history.back().copied().unwrap_or_default();
         let ram = metrics::percentage(sample.memory);
-        let accent = panel_accent(theme);
-        let second = rgb(if theme.is_dark() { 0x90bafa } else { 0x255b97 }).into();
-        let disk = self
-            .snapshot
-            .volumes
-            .iter()
-            .find(|volume| volume.mount == std::path::Path::new("/System/Volumes/Data"))
-            .or_else(|| {
-                self.snapshot
-                    .volumes
-                    .iter()
-                    .find(|volume| volume.mount == std::path::Path::new("/"))
-            });
+        let colors = MonitorColors::new(theme);
+        let disk = self.snapshot.system_volume();
         let free = disk
             .map(|volume| metrics::capacity(volume.available))
             .unwrap_or_else(|| "—".into());
-        let peak = self
-            .snapshot
-            .history
-            .iter()
-            .fold(1024_f64, |peak, reading| {
-                peak.max(reading.receive.unwrap_or_default())
-                    .max(reading.transmit.unwrap_or_default())
-            });
+        let peak = self.snapshot.network_peak();
         div()
             .flex()
             .flex_col()
@@ -328,43 +314,80 @@ impl QuickPanel {
                         div()
                             .flex()
                             .gap_2()
-                            .child(reading(
-                                "CPU 使用率",
-                                metrics::percentage(sample.cpu),
-                                sample.cpu,
-                                accent,
-                                theme,
-                            ))
-                            .child(reading(
-                                "GPU 使用率",
-                                metrics::percentage(sample.gpu),
-                                sample.gpu,
-                                second,
-                                theme,
-                            )),
+                            .child(
+                                reading(
+                                    "CPU 使用率",
+                                    metrics::percentage(sample.cpu),
+                                    colors.cpu,
+                                    theme,
+                                )
+                                .child(div().h(px(20.)).child(
+                                    chart(
+                                        &self.snapshot,
+                                        "quick-cpu",
+                                        "处理器趋势",
+                                        |p| p.cpu,
+                                        colors.cpu,
+                                        100.,
+                                    ),
+                                )),
+                            )
+                            .child(
+                                reading(
+                                    "GPU 使用率",
+                                    metrics::percentage(sample.gpu),
+                                    colors.gpu,
+                                    theme,
+                                )
+                                .child(div().h(px(20.)).child(
+                                    chart(
+                                        &self.snapshot,
+                                        "quick-gpu",
+                                        "图形趋势",
+                                        |p| p.gpu,
+                                        colors.gpu,
+                                        100.,
+                                    ),
+                                )),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .child(
-                                reading("内存占用", ram, sample.memory, accent, theme)
+                                reading("内存占用", ram, colors.memory, theme)
+                                    .child(meter(sample.memory, colors.memory))
+                                    .child(note(
+                                        self.snapshot
+                                            .memory_details
+                                            .map_or("内存压力 —".into(), |stats| {
+                                                format!("压力 {}", stats.pressure_text())
+                                            }),
+                                        theme,
+                                    ))
                                     .cursor_pointer()
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.select(Tab::Memory, cx)),
                                     ),
                             )
-                            .child(reading(
-                                "内置盘可用",
-                                free,
-                                disk.and_then(|volume| {
-                                    (volume.capacity > 0).then_some({
-                                        volume.available as f64 * 100. / volume.capacity as f64
-                                    })
-                                }),
-                                second,
-                                theme,
-                            )),
+                            .child(
+                                reading("内置盘可用", free, colors.network, theme)
+                                    .child(meter(
+                                        disk.and_then(|volume| volume.used_ratio()),
+                                        colors.network,
+                                    ))
+                                    .child(note(
+                                        disk.map_or("容量 —".into(), |volume| {
+                                            format!("共 {}", metrics::capacity(volume.capacity))
+                                        }),
+                                        theme,
+                                    ))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_page("--hardware", window, cx)
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -399,7 +422,7 @@ impl QuickPanel {
                                 "quick-rx",
                                 "下载趋势",
                                 |reading: &Reading| reading.receive,
-                                accent,
+                                colors.network,
                                 peak,
                             )))
                             .child(div().flex_1().min_w_0().child(chart(
@@ -407,7 +430,7 @@ impl QuickPanel {
                                 "quick-tx",
                                 "上传趋势",
                                 |reading: &Reading| reading.transmit,
-                                second,
+                                colors.gpu,
                                 peak,
                             ))),
                     ),
@@ -559,6 +582,12 @@ impl QuickPanel {
                 "memory-pressure",
                 "内存压力",
                 stats.map_or("不可用", |stats| stats.pressure_text()).into(),
+                theme,
+            ))
+            .child(metric(
+                "memory-swap",
+                "交换空间",
+                swap_label(snapshot),
                 theme,
             ))
             .child(metric(
@@ -930,14 +959,7 @@ fn panel_accent(theme: &Theme) -> Hsla {
     rgb(if theme.is_dark() { 0x77ddca } else { 0x08756a }).into()
 }
 
-fn reading(
-    title: &'static str,
-    value: String,
-    ratio: Option<f64>,
-    accent: Hsla,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let tint = if theme.is_dark() { 0x1b3338 } else { 0xe8f4f1 };
+fn reading(title: &'static str, value: String, accent: Hsla, theme: &Theme) -> Stateful<Div> {
     div()
         .id(title)
         .flex_1()
@@ -946,7 +968,7 @@ fn reading(
         .flex_col()
         .gap_1()
         .rounded_lg()
-        .bg(rgb(tint))
+        .bg(accent.opacity(0.1))
         .px_3()
         .py_2()
         .child(note(title.to_owned(), theme))
@@ -954,22 +976,6 @@ fn reading(
             Label::new(value)
                 .text_xl()
                 .font_weight(FontWeight::SEMIBOLD),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(3.))
-                .rounded_full()
-                .bg(accent.opacity(0.17))
-                .child(
-                    div()
-                        .w(relative(
-                            (ratio.unwrap_or_default() / 100.).clamp(0., 1.) as f32
-                        ))
-                        .h_full()
-                        .rounded_full()
-                        .bg(accent),
-                ),
         )
 }
 

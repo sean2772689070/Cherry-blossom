@@ -79,6 +79,10 @@ for size in 16 32 128 256 512; do
   sips -z "$double" "$double" "$stage/full.png" --out "$icon/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$icon" -o "$app/Contents/Resources/CherryBlossom.icns"
+for embedded in "$agent" "$panel"; do
+  mkdir -p "$embedded/Contents/Resources"
+  install -m 644 "$app/Contents/Resources/CherryBlossom.icns" "$embedded/Contents/Resources/CherryBlossom.icns"
+done
 
 cat > "$stage/finder.entitlements" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
