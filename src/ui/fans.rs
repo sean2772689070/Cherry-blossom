@@ -337,6 +337,7 @@ impl Render for FansPage {
                                     ]
                                     .map(|(name, value)| {
                                         div()
+                                            .id(name)
                                             .flex_1()
                                             .min_w(rems(7.))
                                             .flex()

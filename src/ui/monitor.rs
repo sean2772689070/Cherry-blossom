@@ -202,6 +202,7 @@ impl Monitor {
                     ]
                     .map(|(id, title, value, history, color)| {
                         div()
+                            .id(title)
                             .flex_1()
                             .min_w_0()
                             .child(rate(title, value, color, theme))
@@ -232,6 +233,7 @@ impl Monitor {
         let summary_strip = div().flex().gap_4().px_2().py_1().children(
             [("内存用量", ram), ("交换空间", swap), ("内置盘可用", disk)].map(|(title, value)| {
                 div()
+                    .id(title)
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -303,46 +305,47 @@ impl Monitor {
                     theme,
                 )
             }));
-        let cores = panel(theme)
-            .flex_1()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(Label::new("逐核负载").font_weight(FontWeight::SEMIBOLD))
-                    .when(!snapshot.cores.is_empty(), |row| {
-                        row.child(note(format!("{} 核", snapshot.cores.len()), theme))
-                    }),
-            )
-            .when(snapshot.cores.is_empty(), |section| {
-                section.child(note("正在读取处理器核心", theme))
-            })
-            .children(snapshot.cores.chunks(2).enumerate().map(|(row, cores)| {
-                div()
-                    .flex()
-                    .gap_3()
-                    .children(cores.iter().enumerate().map(|(column, usage)| {
-                        let index = row * 2 + column + 1;
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(note(format!("核心 {index}"), theme))
-                                    .child(Label::new(format!("{usage:.0}%")).text_sm()),
-                            )
-                            .child(meter(Some(f64::from(*usage)), colors.cpu))
-                    }))
-            }));
+        let cores =
+            panel(theme)
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(Label::new("逐核负载").font_weight(FontWeight::SEMIBOLD))
+                        .when(!snapshot.cores.is_empty(), |row| {
+                            row.child(note(format!("{} 核", snapshot.cores.len()), theme))
+                        }),
+                )
+                .when(snapshot.cores.is_empty(), |section| {
+                    section.child(note("正在读取处理器核心", theme))
+                })
+                .children(snapshot.cores.chunks(2).enumerate().map(|(row, cores)| {
+                    div().id(("core-row", row)).flex().gap_3().children(
+                        cores.iter().enumerate().map(|(column, usage)| {
+                            let index = row * 2 + column + 1;
+                            div()
+                                .id(("cpu-core", index))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(note(format!("核心 {index}"), theme))
+                                        .child(Label::new(format!("{usage:.0}%")).text_sm()),
+                                )
+                                .child(meter(Some(f64::from(*usage)), colors.cpu))
+                        }),
+                    )
+                }));
         let storage = panel(theme)
             .child(Label::new("磁盘容量").font_weight(FontWeight::SEMIBOLD))
             .when(snapshot.volumes.is_empty(), |section| {
@@ -350,6 +353,7 @@ impl Monitor {
             })
             .children(snapshot.volumes.iter().map(|volume| {
                 div()
+                    .id(SharedString::from(volume.mount.display().to_string()))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -554,8 +558,9 @@ pub(super) fn meter(percent: Option<f64>, color: Hsla) -> Div {
         )))
 }
 
-fn detail(title: &str, value: &str, theme: &Theme) -> Div {
+fn detail(title: &str, value: &str, theme: &Theme) -> Stateful<Div> {
     div()
+        .id(SharedString::from(title.to_owned()))
         .flex()
         .items_center()
         .justify_between()
