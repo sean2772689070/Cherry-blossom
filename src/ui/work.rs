@@ -1580,15 +1580,16 @@ impl Workspace {
             })
     }
 
-    fn move_metric(&mut self, metric: Metric, delta: isize, cx: &mut Context<Self>) {
-        let metrics = &mut self.preferences.metrics;
-        if let Some(index) = metrics.iter().position(|value| *value == metric)
-            && let Some(destination) = index.checked_add_signed(delta)
-            && destination < metrics.len()
-        {
-            metrics.swap(index, destination);
-            self.save(cx);
-        }
+    fn menu_metric_checkbox(&self, metric: Metric, cx: &Context<Self>) -> Checkbox {
+        let selected = self.preferences.metrics.contains(&metric);
+        Checkbox::new(metric.abbreviation())
+            .label(metric.title())
+            .checked(selected)
+            .disabled(selected && self.preferences.metrics.len() == 1)
+            .on_click(cx.listener(move |this, checked, _, cx| {
+                this.preferences.set_menu_metric(metric, *checked);
+                this.save(cx);
+            }))
     }
 
     fn settings(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
@@ -1605,10 +1606,11 @@ impl Workspace {
             .border_color(theme.border)
             .rounded_lg();
         let preferences = &self.preferences;
-        let ordered = preferences.metrics.iter().copied().chain(
-            Metric::ALL
-                .into_iter()
-                .filter(|metric| !preferences.metrics.contains(metric)),
+        let compact = preferences.compact_menu_bar;
+        let selected = Metric::menu_groups(preferences.metrics.iter().copied(), compact);
+        let ordered = Metric::menu_groups(
+            preferences.metrics.iter().copied().chain(Metric::ALL),
+            compact,
         );
         surface
             .child(
@@ -1633,52 +1635,63 @@ impl Workspace {
                 "已选指标按下列顺序显示。菜单栏空间不足时优先保留排在前面的指标。",
                 theme,
             ))
-            .children(ordered.map(|metric| {
-                let position = preferences
-                    .metrics
-                    .iter()
-                    .position(|active| *active == metric);
-                let selected = position.is_some();
+            .child(
+                Checkbox::new("menu-compact")
+                    .label("菜单栏紧凑模式")
+                    .checked(preferences.compact_menu_bar)
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        this.preferences.compact_menu_bar = *checked;
+                        this.save(cx);
+                    })),
+            )
+            .children(ordered.into_iter().map(|group| {
+                let position = selected.iter().position(|active| *active == group);
+                let readings = group.directions().map_or_else(
+                    || vec![self.menu_metric_checkbox(group, cx)],
+                    |directions| {
+                        directions
+                            .map(|metric| self.menu_metric_checkbox(metric, cx))
+                            .into()
+                    },
+                );
                 div()
-                    .id(metric.abbreviation())
+                    .id(group.abbreviation())
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
-                        div().flex_1().child(
-                            Checkbox::new(metric.abbreviation())
-                                .label(metric.title())
-                                .checked(selected)
-                                .disabled(selected && preferences.metrics.len() == 1)
-                                .on_click(cx.listener(move |this, checked, _, cx| {
-                                    if *checked && !this.preferences.metrics.contains(&metric) {
-                                        this.preferences.metrics.push(metric);
-                                    } else if !checked && this.preferences.metrics.len() > 1 {
-                                        this.preferences.metrics.retain(|value| *value != metric);
-                                    }
-                                    this.save(cx);
-                                })),
-                        ),
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .children(readings),
                     )
                     .when_some(position, |row, position| {
                         row.child(
                             Button::new(("move-up", position))
                                 .label("上移")
+                                .accessibility_label(format!("上移{}", group.title()))
                                 .small()
                                 .ghost()
                                 .disabled(position == 0)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.move_metric(metric, -1, cx)
+                                    if this.preferences.move_menu_group(group, -1) {
+                                        this.save(cx);
+                                    }
                                 })),
                         )
                         .child(
                             Button::new(("move-down", position))
                                 .label("下移")
+                                .accessibility_label(format!("下移{}", group.title()))
                                 .small()
                                 .ghost()
-                                .disabled(position + 1 >= preferences.metrics.len())
+                                .disabled(position + 1 >= selected.len())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.move_metric(metric, 1, cx)
+                                    if this.preferences.move_menu_group(group, 1) {
+                                        this.save(cx);
+                                    }
                                 })),
                         )
                     })
@@ -1714,15 +1727,6 @@ impl Workspace {
                                 this.save(cx);
                             })),
                     ),
-            )
-            .child(
-                Checkbox::new("menu-compact")
-                    .label("菜单栏紧凑模式")
-                    .checked(preferences.compact_menu_bar)
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        this.preferences.compact_menu_bar = *checked;
-                        this.save(cx);
-                    })),
             )
             .child(
                 Checkbox::new("menu-labels")

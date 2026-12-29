@@ -78,14 +78,34 @@ impl Metric {
         }
     }
 
+    pub fn directions(self) -> Option<[Self; 2]> {
+        match self {
+            Self::Network => Some([Self::NetworkDown, Self::NetworkUp]),
+            Self::DiskIo => Some([Self::DiskRead, Self::DiskWrite]),
+            _ => None,
+        }
+    }
+
+    pub fn menu_group(self, compact: bool) -> Self {
+        if compact { self.overview_group() } else { self }
+    }
+
+    pub fn menu_groups(metrics: impl IntoIterator<Item = Self>, compact: bool) -> Vec<Self> {
+        let mut seen = std::collections::HashSet::new();
+        metrics
+            .into_iter()
+            .map(|metric| metric.menu_group(compact))
+            .filter(|metric| seen.insert(*metric))
+            .collect()
+    }
+
     fn normalize(metrics: Vec<Self>) -> Vec<Self> {
         let mut seen = std::collections::HashSet::new();
         let mut metrics: Vec<_> = metrics
             .into_iter()
-            .flat_map(|metric| match metric {
-                Self::Network => [Some(Self::NetworkDown), Some(Self::NetworkUp)],
-                Self::DiskIo => [Some(Self::DiskRead), Some(Self::DiskWrite)],
-                _ => [Some(metric), None],
+            .flat_map(|metric| match metric.directions() {
+                Some([first, second]) => [Some(first), Some(second)],
+                None => [Some(metric), None],
             })
             .flatten()
             .filter(|metric| seen.insert(*metric))
@@ -156,6 +176,62 @@ impl Default for Preferences {
             maximum_width: 240.,
             mouse: Mouse::default(),
         }
+    }
+}
+
+impl Preferences {
+    pub fn move_menu_group(&mut self, group: Metric, delta: isize) -> bool {
+        let compact = self.compact_menu_bar;
+        let mut order = Metric::menu_groups(self.metrics.iter().copied(), compact);
+        let Some((source, destination)) = order
+            .iter()
+            .position(|&item| item == group)
+            .and_then(|index| {
+                index
+                    .checked_add_signed(delta)
+                    .map(|destination| (index, destination))
+            })
+            .filter(|&(_, destination)| destination < order.len())
+        else {
+            return false;
+        };
+        order.swap(source, destination);
+        self.metrics = order
+            .into_iter()
+            .flat_map(|group| {
+                self.metrics
+                    .iter()
+                    .copied()
+                    .filter(move |metric| metric.menu_group(compact) == group)
+            })
+            .collect();
+        true
+    }
+
+    pub fn set_menu_metric(&mut self, metric: Metric, enabled: bool) {
+        if enabled == self.metrics.contains(&metric) || (!enabled && self.metrics.len() == 1) {
+            return;
+        }
+        let compact = self.compact_menu_bar;
+        let group = metric.menu_group(compact);
+        let belongs = |item: &Metric| item.menu_group(compact) == group;
+        let index = self
+            .metrics
+            .iter()
+            .position(belongs)
+            .unwrap_or(self.metrics.len());
+        let mut selected = self
+            .metrics
+            .iter()
+            .copied()
+            .filter(belongs)
+            .filter(|&item| item != metric)
+            .collect::<Vec<_>>();
+        if enabled {
+            selected.push(metric);
+        }
+        self.metrics.retain(|item| !belongs(item));
+        self.metrics.splice(index..index, selected);
     }
 }
 
@@ -474,6 +550,34 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_directions_keep_their_group_position_when_toggled_and_reordered() {
+        use Metric::*;
+        let mut prefs = Preferences {
+            compact_menu_bar: true,
+            metrics: vec![NetworkUp, Cpu, DiskRead, NetworkDown, DiskWrite, Fan],
+            ..Preferences::default()
+        };
+        prefs.set_menu_metric(NetworkUp, false);
+        assert_eq!(prefs.metrics, [NetworkDown, Cpu, DiskRead, DiskWrite, Fan]);
+        prefs.set_menu_metric(NetworkUp, true);
+        assert_eq!(
+            prefs.metrics,
+            [NetworkDown, NetworkUp, Cpu, DiskRead, DiskWrite, Fan]
+        );
+        assert!(prefs.move_menu_group(DiskIo, -1));
+        assert_eq!(
+            prefs.metrics,
+            [NetworkDown, NetworkUp, DiskRead, DiskWrite, Cpu, Fan]
+        );
+        prefs.compact_menu_bar = false;
+        assert!(prefs.move_menu_group(DiskWrite, -1));
+        assert_eq!(
+            prefs.metrics,
+            [NetworkDown, NetworkUp, DiskWrite, DiskRead, Cpu, Fan]
+        );
+    }
 
     #[test]
     fn splits_legacy_metrics_in_place_and_keeps_independent_directions() -> Result<()> {

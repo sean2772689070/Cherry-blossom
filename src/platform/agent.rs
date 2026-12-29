@@ -12,19 +12,20 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, Sel};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy,
-    NSAttributedStringAttachmentConveniences, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSFont, NSFontAttributeName, NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextAttachment,
-    NSWorkspace,
+    NSAttributedStringAttachmentConveniences, NSAttributedStringNSStringDrawing,
+    NSCellImagePosition, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
+    NSFontAttributeName, NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextAttachment, NSWorkspace,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSString, NSTimer,
+    NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
+    NSTimer,
 };
 
 use crate::{
@@ -704,12 +705,13 @@ struct StatusLayout {
 }
 
 fn choose_status(
-    parts: &StatusParts,
+    group_sizes: &[usize],
+    preferred: f64,
     available: f64,
     mut measure: impl FnMut(usize, Overflow, f64) -> f64,
 ) -> StatusLayout {
-    let count = parts.metrics.len();
-    let preferred = parts.preferred_width.min(available);
+    let count = group_sizes.len();
+    let preferred = preferred.min(available);
     for font in FONT_SIZES {
         let overflow = Overflow::None;
         let width = measure(count, overflow, font);
@@ -723,7 +725,8 @@ fn choose_status(
         }
     }
     for shown in (1..count).rev() {
-        for overflow in [Overflow::Count(count - shown), Overflow::None] {
+        let hidden = group_sizes[shown..].iter().sum();
+        for overflow in [Overflow::Count(hidden), Overflow::None] {
             let width = measure(shown, overflow, MIN_FONT);
             if width <= available {
                 return StatusLayout {
@@ -762,74 +765,183 @@ fn status_symbol(metric: Metric) -> &'static str {
     }
 }
 
-fn status_title(
+fn append_status_text(title: &NSMutableAttributedString, font: &NSFont, text: &str) {
+    // The dictionary's AppKit font attribute has an NSFont value.
+    let attributes = NSDictionary::from_slices(&[unsafe { NSFontAttributeName }], &[font.as_ref()]);
+    let run = unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str(text),
+            Some(&attributes),
+        )
+    };
+    title.appendAttributedString(&run);
+}
+
+fn append_status_reading(
+    title: &NSMutableAttributedString,
+    font: &NSFont,
+    reading: &StatusReading,
     parts: &StatusParts,
-    shown: usize,
+) {
+    let metric = reading.metric;
+    let configuration =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(font.pointSize(), 0.23);
+    let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(status_symbol(metric)),
+        Some(&NSString::from_str(metric.title())),
+    )
+    .and_then(|image| image.imageWithSymbolConfiguration(&configuration));
+    if let Some(image) = symbol.as_ref() {
+        let attachment = NSTextAttachment::new();
+        let size = image.size();
+        let baseline = ((font.capHeight() - size.height) / 2.).floor();
+        attachment.setBounds(NSRect::new(NSPoint::new(0., baseline), size));
+        attachment.setImage(Some(image));
+        title.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
+            &attachment,
+        ));
+        append_status_text(title, font, if parts.compact { "\u{2009}" } else { " " });
+    }
+    if symbol.is_none() {
+        append_status_text(title, font, metric.abbreviation());
+        append_status_text(title, font, " ");
+    } else if parts.show_labels && metric != Metric::Fan {
+        append_status_text(title, font, metric.overview_group().abbreviation());
+        append_status_text(title, font, " ");
+    }
+    if parts.compact {
+        append_status_text(title, font, &reading.value.replace(' ', ""));
+    } else {
+        append_status_text(title, font, &reading.value);
+    }
+}
+
+fn status_groups(parts: &StatusParts) -> Vec<Vec<&StatusReading>> {
+    let ordered = Metric::menu_groups(
+        parts.metrics.iter().map(|reading| reading.metric),
+        parts.compact,
+    );
+    ordered
+        .into_iter()
+        .map(|group| {
+            let mut readings = parts
+                .metrics
+                .iter()
+                .filter(|reading| reading.metric.menu_group(parts.compact) == group)
+                .collect::<Vec<_>>();
+            if let Some([first, _]) = group.directions() {
+                readings.sort_by_key(|reading| reading.metric != first);
+            }
+            readings
+        })
+        .collect()
+}
+
+fn standard_status_title(
+    parts: &StatusParts,
+    groups: &[Vec<&StatusReading>],
     overflow: Overflow,
     font: &NSFont,
 ) -> Retained<NSMutableAttributedString> {
     let title = NSMutableAttributedString::new();
-    // The font attribute's key is an AppKit constant and its value must be an NSFont.
-    let attributes = NSDictionary::from_slices(&[unsafe { NSFontAttributeName }], &[font.as_ref()]);
-    let append = |text: &str| {
-        // The dictionary contains the single strongly typed AppKit font attribute.
-        let run = unsafe {
-            NSAttributedString::initWithString_attributes(
-                NSAttributedString::alloc(),
-                &NSString::from_str(text),
-                Some(&attributes),
-            )
-        };
-        title.appendAttributedString(&run);
-    };
     if parts.paused {
-        append("⏸ ");
+        append_status_text(&title, font, "⏸ ");
     }
-    let symbols =
-        NSImageSymbolConfiguration::configurationWithPointSize_weight(font.pointSize(), 0.23);
-    for (index, reading) in parts.metrics[..shown].iter().enumerate() {
+    for (index, readings) in groups.iter().enumerate() {
         if index != 0 {
-            append(parts.separator);
+            append_status_text(&title, font, parts.separator);
         }
-        let metric = reading.metric;
-        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(status_symbol(metric)),
-            Some(&NSString::from_str(metric.title())),
-        )
-        .and_then(|image| image.imageWithSymbolConfiguration(&symbols));
-        if let Some(image) = symbol.as_ref() {
-            let attachment = NSTextAttachment::new();
-            let size = image.size();
-            let baseline = ((font.capHeight() - size.height) / 2.).floor();
-            attachment.setBounds(NSRect::new(NSPoint::new(0., baseline), size));
-            attachment.setImage(Some(image));
-            title.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
-                &attachment,
-            ));
-            append(if parts.compact { "\u{2009}" } else { " " });
-        }
-        if symbol.is_none() {
-            append(metric.abbreviation());
-            append(" ");
-        } else if parts.show_labels && metric != Metric::Fan {
-            append(metric.overview_group().abbreviation());
-            append(" ");
-        }
-        if parts.compact {
-            append(&reading.value.replace(' ', ""));
-        } else {
-            append(&reading.value);
-        }
+        append_status_reading(&title, font, readings[0], parts);
     }
     match overflow {
         Overflow::None => {}
         Overflow::Count(count) => {
-            append(parts.separator);
-            append(&format!("+{count}"));
+            append_status_text(&title, font, parts.separator);
+            append_status_text(&title, font, &format!("+{count}"));
         }
-        Overflow::Ellipsis => append("⋯"),
+        Overflow::Ellipsis => append_status_text(&title, font, "⋯"),
     }
     title
+}
+
+fn compact_status_image(
+    parts: &StatusParts,
+    groups: &[Vec<&StatusReading>],
+    overflow: Overflow,
+    font: &NSFont,
+) -> Retained<NSImage> {
+    const HEIGHT: f64 = 22.;
+    const ROW_OFFSET: f64 = 5.;
+    let rate_font = NSFont::monospacedDigitSystemFontOfSize_weight(
+        (font.pointSize() - 1.).clamp(9., 10.),
+        0.23,
+    );
+    let text = |value: &str| {
+        let line = NSMutableAttributedString::new();
+        append_status_text(&line, font, value);
+        line
+    };
+    let mut width: f64 = 0.;
+    let mut positions = Vec::new();
+    let mut column = |lines: Vec<Retained<NSMutableAttributedString>>| {
+        let mut column_width: f64 = 0.;
+        let stacked = lines.len() == 2;
+        for (index, line) in lines.into_iter().enumerate() {
+            let size = line.size();
+            let offset = if stacked {
+                [ROW_OFFSET, -ROW_OFFSET][index]
+            } else {
+                0.
+            };
+            let y = ((HEIGHT - size.height) / 2. + offset).round();
+            column_width = column_width.max(size.width);
+            positions.push((line, NSPoint::new(width, y)));
+        }
+        width += column_width;
+    };
+    if parts.paused {
+        column(vec![text("⏸ ")]);
+    }
+    for (index, readings) in groups.iter().enumerate() {
+        if index != 0 {
+            column(vec![text(parts.separator)]);
+        }
+        let font = if readings.len() == 2 {
+            &rate_font
+        } else {
+            font
+        };
+        column(
+            readings
+                .iter()
+                .map(|reading| {
+                    let line = NSMutableAttributedString::new();
+                    append_status_reading(&line, font, reading, parts);
+                    line
+                })
+                .collect(),
+        );
+    }
+    match overflow {
+        Overflow::None => {}
+        Overflow::Count(count) => {
+            column(vec![text(&format!("{}{count:+}", parts.separator))]);
+        }
+        Overflow::Ellipsis => column(vec![text("⋯")]),
+    }
+    let image = NSImage::imageWithSize_flipped_drawingHandler(
+        NSSize::new(width.ceil(), HEIGHT),
+        false,
+        &block2::RcBlock::new(move |_: NSRect| {
+            for (line, origin) in &positions {
+                line.drawAtPoint(*origin);
+            }
+            Bool::YES
+        }),
+    );
+    image.setTemplate(true);
+    image
 }
 
 // Accessibility coordinates use the top edge of the primary display as the vertical origin.
@@ -931,21 +1043,43 @@ fn update_button(
     marker: MainThreadMarker,
 ) {
     let budget = status_space(button, marker);
-    let layout = choose_status(parts, budget, |shown, overflow, size| {
+    let groups = status_groups(parts);
+    let group_sizes = groups.iter().map(Vec::len).collect::<Vec<_>>();
+    if parts.compact {
+        button.setTitle(&NSString::from_str(""));
+        button.setImagePosition(NSCellImagePosition::ImageOnly);
+    } else {
+        button.setImage(None);
+        button.setImagePosition(NSCellImagePosition::NoImage);
+    }
+    let apply = |shown, overflow, size| {
         let font = NSFont::monospacedDigitSystemFontOfSize_weight(size, 0.);
-        button.setFont(Some(&font));
-        button.setAttributedTitle(&status_title(parts, shown, overflow, &font));
+        if parts.compact {
+            button.setImage(Some(&compact_status_image(
+                parts,
+                &groups[..shown],
+                overflow,
+                &font,
+            )));
+        } else {
+            button.setFont(Some(&font));
+            button.setAttributedTitle(&standard_status_title(
+                parts,
+                &groups[..shown],
+                overflow,
+                &font,
+            ));
+        }
         (button.intrinsicContentSize().width + 4.).ceil()
-    });
-    let font = NSFont::monospacedDigitSystemFontOfSize_weight(layout.font, 0.);
-    button.setFont(Some(&font));
-    button.setAttributedTitle(&status_title(parts, layout.shown, layout.overflow, &font));
+    };
+    let layout = choose_status(&group_sizes, parts.preferred_width, budget, apply);
+    apply(layout.shown, layout.overflow, layout.font);
     if (layout.width - item.length()).abs() > 0.5 {
         item.setLength(layout.width);
     }
-    let full = parts
-        .metrics
+    let full = groups
         .iter()
+        .flatten()
         .map(|reading| format!("{} {}", reading.metric.title(), reading.value))
         .collect::<Vec<_>>()
         .join(" · ");
@@ -954,7 +1088,7 @@ fn update_button(
     } else {
         ""
     };
-    let hidden = parts.metrics.len() - layout.shown;
+    let hidden: usize = group_sizes[layout.shown..].iter().sum();
     let more = if hidden > 0 {
         format!(" · 另有 {hidden} 项，打开快速面板查看")
     } else {
@@ -1026,27 +1160,6 @@ fn status_parts(
 mod tests {
     use super::*;
 
-    fn parts() -> StatusParts {
-        StatusParts {
-            metrics: [
-                (Metric::Cpu, "12%"),
-                (Metric::Memory, "62%"),
-                (Metric::NetworkDown, "11 KB/s"),
-            ]
-            .map(|(metric, value)| StatusReading {
-                metric,
-                value: value.into(),
-            })
-            .into(),
-            updates: 7,
-            separator: " · ",
-            show_labels: true,
-            compact: false,
-            preferred_width: 250.,
-            paused: false,
-        }
-    }
-
     fn measure(shown: usize, overflow: Overflow, size: f64) -> f64 {
         let suffix = match overflow {
             Overflow::None => 0,
@@ -1058,26 +1171,24 @@ mod tests {
 
     #[test]
     fn shrinks_to_the_minimum_then_grows_to_fit_all_metrics() {
-        let layout = choose_status(&parts(), 600., measure);
+        let layout = choose_status(&[1, 1, 2], 250., 600., measure);
         assert_eq!(layout.font, MIN_FONT);
         assert_eq!(layout.shown, 3);
-        assert!(layout.width > parts().preferred_width);
-        let mut wide = parts();
-        wide.preferred_width = 700.;
-        assert_eq!(choose_status(&wide, 700., measure).font, 12.);
+        assert!(layout.width > 250.);
+        assert_eq!(choose_status(&[1, 1, 2], 700., 700., measure).font, 12.);
     }
 
     #[test]
     fn constrained_menu_keeps_complete_priority_metrics() {
-        let layout = choose_status(&parts(), 205., measure);
+        let layout = choose_status(&[1, 1, 2], 250., 205., measure);
         assert_eq!(layout.font, MIN_FONT);
         assert_eq!(layout.shown, 2);
         assert_eq!(layout.overflow, Overflow::None);
         assert!(layout.width <= 205.);
-        let layout = choose_status(&parts(), 255., measure);
+        let layout = choose_status(&[1, 1, 2], 250., 255., measure);
         assert_eq!(layout.shown, 2);
-        assert_eq!(layout.overflow, Overflow::Count(1));
-        let layout = choose_status(&parts(), 36., measure);
+        assert_eq!(layout.overflow, Overflow::Count(2));
+        let layout = choose_status(&[1, 1, 2], 250., 36., measure);
         assert_eq!(layout.shown, 0);
         assert_eq!(layout.overflow, Overflow::Ellipsis);
     }
