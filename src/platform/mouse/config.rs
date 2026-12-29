@@ -24,7 +24,7 @@ impl Trigger {
     pub fn title(self) -> String {
         match self {
             Self::Button(2) => "中键".into(),
-            Self::Button(value) => format!("鼠标键 {}", value + 1),
+            Self::Button(value) => format!("鼠标键 {}", u32::from(value) + 1),
             Self::Key(54 | 55) => "⌘".into(),
             Self::Key(56 | 60) => "⇧".into(),
             Self::Key(58 | 61) => "⌥".into(),
@@ -324,6 +324,25 @@ impl Mouse {
                 .any(|profile| !profile.excluded && profile.enabled == Some(true))
     }
 
+    pub fn uses_logitech(&self) -> bool {
+        let is_logitech = |trigger| matches!(trigger, Trigger::Logitech(_));
+        let logitech_keys = |keys: ScrollKeys| {
+            [keys.horizontal, keys.boost, keys.bypass]
+                .into_iter()
+                .flatten()
+                .any(is_logitech)
+        };
+        let logitech_binding =
+            |bindings: &[Binding]| bindings.iter().any(|entry| is_logitech(entry.trigger));
+        logitech_keys(self.global().keys)
+            || logitech_binding(&self.bindings)
+            || self.profiles.values().any(|profile| {
+                !profile.excluded
+                    && (profile.keys.is_some_and(logitech_keys)
+                        || logitech_binding(&profile.bindings))
+            })
+    }
+
     pub fn effective(&self, app: &str) -> Option<Effective> {
         let profile = self.profiles.get(app);
         if !profile
@@ -372,6 +391,17 @@ impl Mouse {
             .iter()
             .find(|binding| binding.trigger == trigger)
             .map(|binding| &binding.action)
+    }
+
+    pub fn windows_direction_only(&mut self) {
+        self.enabled = true;
+        self.direction = Direction::Windows;
+        self.reverse_horizontal = false;
+        self.reverse_vertical = false;
+        self.smooth_horizontal = false;
+        self.smooth_vertical = false;
+        self.trackpad = false;
+        self.high_resolution = false;
     }
 
     pub fn windows_preset(&mut self) {

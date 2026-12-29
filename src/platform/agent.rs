@@ -161,6 +161,7 @@ pub fn run(store: Store) -> Result<()> {
         next: RefCell::new(None),
         panel: RefCell::new(None),
         updates: RefCell::new(None),
+        mouse_toggle: RefCell::new(None),
         sampler: RefCell::new(Some(sampler)),
     });
     // NSObject initializes the Rust-defined instance before AppKit callbacks.
@@ -196,6 +197,7 @@ struct AgentState {
     next: RefCell<Option<Instant>>,
     panel: RefCell<Option<Child>>,
     updates: RefCell<Option<Retained<NSMenuItem>>>,
+    mouse_toggle: RefCell<Option<Retained<NSMenuItem>>>,
     mouse: RefCell<Option<super::mouse::Driver>>,
     sampler: RefCell<Option<std::thread::JoinHandle<()>>>,
 }
@@ -304,6 +306,19 @@ define_class!(
             state.next.replace(None);
         }
 
+        #[unsafe(method(toggleMouseProcessing:))]
+        fn toggle_mouse(&self, _: &AnyObject) {
+            let state = self.ivars();
+            if super::mouse::set_paused(&state.store, !super::mouse::paused(&state.store)).is_ok() {
+                self.refresh_mouse(&state.store.preferences());
+            }
+        }
+
+        #[unsafe(method(showMouseSettings:))]
+        fn show_mouse_settings(&self, _: &AnyObject) {
+            let _ = launch_feature(&self.ivars().store, "--mouse", &[]);
+        }
+
         #[unsafe(method(stopCherry:))]
         fn stop(&self, _: &AnyObject) {
             self.stop_agent();
@@ -327,6 +342,12 @@ impl Agent {
         button.setTitle(&NSString::from_str("Cherry"));
         self.add_menu("打开系统概览", sel!(showOverview:));
         self.add_menu("监控设置", sel!(showPreferences:));
+        if !state.store.preview {
+            state.mouse_toggle.replace(Some(
+                self.add_menu("暂停鼠标处理", sel!(toggleMouseProcessing:)),
+            ));
+            self.add_menu("鼠标设置", sel!(showMouseSettings:));
+        }
         self.add_menu("暂停 / 恢复指标采样", sel!(toggleSampling:));
         state.updates.replace(Some(
             self.add_menu("开发环境与版本更新", sel!(showDevelopment:)),
@@ -355,7 +376,19 @@ impl Agent {
         let mut driver = state.mouse.borrow_mut();
         let trusted = mouse::trusted();
         let hid_trusted = mouse::hid_trusted();
-        if !preferences.mouse.has_active_rules() || !trusted {
+        let paused = mouse::paused(&state.store);
+        if let Some(item) = state.mouse_toggle.borrow().as_deref() {
+            let title = if paused {
+                "恢复鼠标处理"
+            } else {
+                "暂停鼠标处理"
+            };
+            if item.title().to_string() != title {
+                item.setTitle(&NSString::from_str(title));
+            }
+            item.setEnabled(preferences.mouse.has_active_rules() || paused);
+        }
+        if paused || !preferences.mouse.has_active_rules() || !trusted {
             driver.take();
             mouse::write_runtime(
                 &state.store,
@@ -363,6 +396,7 @@ impl Agent {
                     trusted,
                     active: false,
                     hid_trusted,
+                    paused,
                     error: None,
                 },
             );
@@ -376,6 +410,7 @@ impl Agent {
                     trusted,
                     active: true,
                     hid_trusted,
+                    paused,
                     error: None,
                 },
             );
@@ -404,6 +439,7 @@ impl Agent {
                 trusted,
                 active: driver.is_some(),
                 hid_trusted,
+                paused,
                 error,
             },
         );

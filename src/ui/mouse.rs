@@ -270,6 +270,24 @@ impl MousePage {
         cx.notify();
     }
 
+    fn cancel_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some((request, _, _)) = self.capture.take() {
+            self.message = Some(match mouse::cancel_recording(&self.store, &request) {
+                Ok(()) => "已取消录制。".into(),
+                Err(error) => format!("{error:#}"),
+            });
+            cx.notify();
+        }
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        match mouse::set_paused(&self.store, !mouse::paused(&self.store)) {
+            Ok(()) => self.message = None,
+            Err(error) => self.message = Some(format!("{error:#}")),
+        }
+        cx.notify();
+    }
+
     fn check_recording(&mut self, cx: &mut Context<Self>) {
         let Some((request, kind, started)) = self.capture.as_ref() else {
             return;
@@ -277,11 +295,16 @@ impl MousePage {
         if let Some(recorded) = mouse::recorded(&self.store, request) {
             let kind = *kind;
             self.capture = None;
+            let Some(trigger) = recorded.trigger else {
+                self.message = Some("已取消录制。".into());
+                cx.notify();
+                return;
+            };
             self.message = None;
             match kind {
-                Capture::Trigger => self.target = Some(recorded.trigger),
+                Capture::Trigger => self.target = Some(trigger),
                 Capture::Shortcut => {
-                    if let Trigger::Key(key) = recorded.trigger {
+                    if let Trigger::Key(key) = trigger {
                         self.bind(
                             Action::Shortcut {
                                 key,
@@ -291,7 +314,7 @@ impl MousePage {
                         );
                     }
                 }
-                Capture::Hold(index) => self.store_hold(index, Some(recorded.trigger), cx),
+                Capture::Hold(index) => self.store_hold(index, Some(trigger), cx),
             }
             cx.notify();
         } else if started.elapsed() > Duration::from_secs(15) {
@@ -405,6 +428,34 @@ impl MousePage {
                                 }
                             })),
                     ),
+            )
+            .child(
+                Button::new("windows-direction-only")
+                    .small()
+                    .ghost()
+                    .label("仅应用 Windows 方向")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.change(
+                            |settings, app| {
+                                if let Some(profile) =
+                                    app.and_then(|id| settings.profiles.get_mut(id))
+                                {
+                                    profile.direction = Some(Direction::Windows);
+                                    profile.enabled = Some(true);
+                                    profile.excluded = false;
+                                    profile.reverse_horizontal = Some(false);
+                                    profile.reverse_vertical = Some(false);
+                                    profile.smooth_horizontal = Some(false);
+                                    profile.smooth_vertical = Some(false);
+                                    profile.trackpad = Some(false);
+                                    profile.high_resolution = Some(false);
+                                } else {
+                                    settings.windows_direction_only();
+                                }
+                            },
+                            cx,
+                        )
+                    })),
             )
             .child(
                 div()
@@ -1057,7 +1108,9 @@ impl MousePage {
 impl Render for MousePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let status = if !self.mouse.has_active_rules() {
+        let status = if self.runtime.paused {
+            "鼠标处理已暂停"
+        } else if !self.mouse.has_active_rules() {
             "已关闭"
         } else if self.runtime.active {
             "正在处理滚轮输入"
@@ -1108,7 +1161,28 @@ impl Render for MousePage {
                                     })),
                             )
                             .when(
-                                self.mouse.has_active_rules() && !self.runtime.active,
+                                self.mouse.has_active_rules() || self.runtime.paused,
+                                |row| {
+                                    row.child(
+                                        Button::new("pause-mouse-processing")
+                                            .label(if self.runtime.paused {
+                                                "恢复处理"
+                                            } else {
+                                                "暂停处理"
+                                            })
+                                            .small()
+                                            .outline()
+                                            .disabled(self.store.preview)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.toggle_pause(cx)),
+                                            ),
+                                    )
+                                },
+                            )
+                            .when(
+                                self.mouse.has_active_rules()
+                                    && !self.runtime.trusted
+                                    && !self.runtime.paused,
                                 |row| {
                                     row.child(
                                         Button::new("authorize-mouse")
@@ -1142,6 +1216,15 @@ impl Render for MousePage {
                     },
                 ),
             ))
+            .when(self.capture.is_some(), |page| {
+                page.child(
+                    Button::new("cancel-recording")
+                        .small()
+                        .ghost()
+                        .label("取消录制")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_capture(cx))),
+                )
+            })
             .when_some(
                 self.message.as_ref().or(self.runtime.error.as_ref()),
                 |content, message| content.child(note(message.clone(), theme)),

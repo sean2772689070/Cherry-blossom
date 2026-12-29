@@ -88,6 +88,10 @@ fn run() -> Result<()> {
             preferences.mouse.windows_preset();
             return store.save_preferences(&preferences);
         }
+        Some("--mouse-pause" | "--mouse-resume") => {
+            anyhow::ensure!(!preview, "请在本机应用中调整鼠标");
+            return platform::mouse::set_paused(&store, flags[0] == "--mouse-pause");
+        }
         Some("--mouse-status") => {
             let status = platform::mouse::read_runtime(&store);
             println!("{}", serde_json::to_string(&status)?);

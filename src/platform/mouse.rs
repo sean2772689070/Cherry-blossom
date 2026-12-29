@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     ffi::c_void,
     ptr::NonNull,
+    time::{Duration, Instant},
 };
 
 use objc2::{MainThreadMarker, rc::Retained};
@@ -24,6 +25,13 @@ const KEY_DOWN: u32 = 10;
 const KEY_UP: u32 = 11;
 const FLAGS_CHANGED: u32 = 12;
 const BUTTON_EVENTS: [u32; 6] = [1, 2, 3, 4, 25, 26];
+const MOUSE_MOVED: u32 = 5;
+const DRAG_EVENTS: [u32; 3] = [6, 7, 27];
+const POINTER_EVENTS: [u32; 4] = [MOUSE_MOVED, 6, 7, 27];
+const POINTER_TOLERANCE: f64 = 3.;
+const SESSION_TAP: u32 = 1;
+const PRIVATE_EVENT_STATE: i32 = -1;
+const PERMIT_ALL_INPUT: u32 = 7;
 const TAG: i64 = 0x0052_4348_5953;
 const SOURCE_USER_DATA: u32 = 42;
 const KEY_CODE: u32 = 9;
@@ -52,7 +60,16 @@ unsafe extern "C" {
     fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     fn CGEventSetDoubleValueField(event: Ref, field: u32, value: f64);
     fn CGEventGetLocation(event: Ref) -> NSPoint;
-    fn CGEventSetLocation(event: Ref, point: NSPoint);
+    fn CGEventCreate(source: Ref) -> Ref;
+    fn CGEventSourceCreate(state: i32) -> Ref;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: Ref, seconds: f64);
+    fn CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        source: Ref,
+        filter: u32,
+        state: u32,
+    );
+    fn CGEventSetSource(event: Ref, source: Ref);
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventGetFlags(event: Ref) -> u64;
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventPost(location: u32, event: Ref);
@@ -113,7 +130,7 @@ impl Scroll {
         bypass: bool,
     ) -> Option<Transform> {
         // Genuine trackpad gestures and their momentum retain the OS direction.
-        if self.continuous && (self.phase != 0 || self.momentum != 0 || !settings.high_resolution) {
+        if self.phase != 0 || self.momentum != 0 || (self.continuous && !settings.high_resolution) {
             return None;
         }
         let mut deltas = self.deltas;
@@ -168,14 +185,24 @@ impl Scroll {
 struct Motion {
     remaining: [f64; 2],
     duration: f64,
-    location: NSPoint,
+    anchor: NSPoint,
+    last_wheel: Option<Instant>,
     phase: bool,
     sent: bool,
     pid: i32,
+    focused_pid: Option<i32>,
     flags: u64,
 }
 
 impl Motion {
+    fn interrupts(&self, pointer: NSPoint, now: Instant) -> bool {
+        self.last_wheel.is_some_and(|last_wheel| {
+            let distance = (pointer.x - self.anchor.x).hypot(pointer.y - self.anchor.y);
+            let limit = Duration::from_secs_f64((self.duration * 0.11).clamp(0.25, 1.1));
+            distance >= POINTER_TOLERANCE || now.saturating_duration_since(last_wheel) >= limit
+        })
+    }
+
     fn frame(&mut self) -> (i32, i32) {
         let portion = 1. - (-1. / (self.duration.max(0.5) * 2.4)).exp();
         let mut amounts = [0; 2];
@@ -192,12 +219,42 @@ impl Motion {
     }
 }
 
+struct EventSource(NonNull<c_void>);
+
+impl EventSource {
+    fn new() -> Option<Self> {
+        let source = NonNull::new(unsafe { CGEventSourceCreate(PRIVATE_EVENT_STATE) })?;
+        unsafe {
+            CGEventSourceSetLocalEventsSuppressionInterval(source.as_ptr(), 0.);
+            for state in [0, 1] {
+                CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+                    source.as_ptr(),
+                    PERMIT_ALL_INPUT,
+                    state,
+                );
+            }
+        }
+        Some(Self(source))
+    }
+
+    fn as_ptr(&self) -> Ref {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for EventSource {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.as_ptr()) };
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Runtime {
     pub trusted: bool,
     pub active: bool,
     pub hid_trusted: bool,
+    pub paused: bool,
     pub error: Option<String>,
 }
 
@@ -213,12 +270,13 @@ pub struct Recording {
     pub id: uuid::Uuid,
     pub kind: RecordKind,
     pub expires: u64,
+    pub owner: i32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Recorded {
     pub id: uuid::Uuid,
-    pub trigger: Trigger,
+    pub trigger: Option<Trigger>,
     pub flags: u64,
 }
 
@@ -230,6 +288,30 @@ pub fn write_runtime(store: &Store, runtime: Runtime) {
     if read_runtime(store) != runtime {
         let _ = store::write_json(&store.data.join("mouse-runtime.json"), &runtime);
     }
+}
+
+pub fn paused(store: &Store) -> bool {
+    store.data.join("mouse-paused").is_file()
+}
+
+pub fn set_paused(store: &Store, pause: bool) -> anyhow::Result<()> {
+    let path = store.data.join("mouse-paused");
+    if pause {
+        store::write_json(&path, &true)
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+pub fn cancel_recording(store: &Store, request: &Recording) -> anyhow::Result<()> {
+    store::write_json(
+        &store.data.join("mouse-recording-cancelled.json"),
+        &request.id,
+    )
 }
 
 pub fn trusted() -> bool {
@@ -263,6 +345,7 @@ pub fn start_recording(store: &Store, kind: RecordKind) -> anyhow::Result<Record
         id: uuid::Uuid::new_v4(),
         kind,
         expires: epoch() + 15,
+        owner: std::process::id() as i32,
     };
     store::write_json(&store.data.join("mouse-recording.json"), &request)?;
     Ok(request)
@@ -276,11 +359,13 @@ pub fn recorded(store: &Store, request: &Recording) -> Option<Recorded> {
 
 struct State {
     store: Store,
+    event_source: EventSource,
     settings: RefCell<Mouse>,
     motion: RefCell<Motion>,
     held: RefCell<HashSet<Trigger>>,
     suppressed: RefCell<HashSet<Trigger>>,
     recording: RefCell<Option<Recording>>,
+    recording_result: RefCell<Option<Recorded>>,
     consumed_record: Cell<Option<uuid::Uuid>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     port: Cell<Option<NonNull<c_void>>>,
@@ -302,11 +387,14 @@ impl Driver {
         );
         let mut state = Box::new(State {
             store,
+            event_source: EventSource::new()
+                .ok_or_else(|| anyhow::anyhow!("无法配置独立的输入事件源"))?,
             settings: RefCell::new(settings),
             motion: RefCell::new(Motion::default()),
             held: RefCell::new(HashSet::new()),
             suppressed: RefCell::new(HashSet::new()),
             recording: RefCell::new(None),
+            recording_result: RefCell::new(None),
             consumed_record: Cell::new(None),
             timer: RefCell::new(None),
             port: Cell::new(None),
@@ -316,12 +404,13 @@ impl Driver {
         });
         let event_mask = BUTTON_EVENTS
             .into_iter()
+            .chain(POINTER_EVENTS)
             .chain([WHEEL, KEY_DOWN, KEY_UP, FLAGS_CHANGED])
             .fold(0_u64, |mask, event| mask | (1_u64 << event));
         // The source and timer run on the main thread and retain access to the boxed state.
         unsafe {
             let port = NonNull::new(CGEventTapCreate(
-                1,
+                SESSION_TAP,
                 0,
                 0,
                 event_mask,
@@ -346,9 +435,28 @@ impl Driver {
     }
 
     pub fn update(&self, settings: Mouse, hid_allowed: bool) {
-        if hid_allowed && self.state.logitech.borrow().is_none() {
+        let cancelled = store::read_json::<uuid::Uuid>(
+            &self.state.store.data.join("mouse-recording-cancelled.json"),
+        )
+        .ok();
+        let focused = frontmost_pid();
+        let request =
+            store::read_json::<Recording>(&self.state.store.data.join("mouse-recording.json"))
+                .ok()
+                .filter(|record| {
+                    record.expires > epoch()
+                        && Some(record.owner) == focused
+                        && Some(record.id) != cancelled
+                        && Some(record.id) != self.state.consumed_record.get()
+                });
+        let use_hid = hid_allowed
+            && (settings.uses_logitech()
+                || request
+                    .as_ref()
+                    .is_some_and(|request| request.kind == RecordKind::Trigger));
+        if use_hid && self.state.logitech.borrow().is_none() {
             self.state.logitech.replace(Some(logitech::Worker::start()));
-        } else if !hid_allowed {
+        } else if !use_hid {
             self.state.logitech.take();
             for code in std::mem::take(&mut *self.state.logitech_pressed.borrow_mut()) {
                 self.state
@@ -361,12 +469,6 @@ impl Driver {
             self.state.settings.replace(settings);
             finish(&self.state);
         }
-        let request =
-            store::read_json::<Recording>(&self.state.store.data.join("mouse-recording.json"))
-                .ok()
-                .filter(|record| {
-                    record.expires >= epoch() && Some(record.id) != self.state.consumed_record.get()
-                });
         self.state.recording.replace(request);
     }
 }
@@ -392,6 +494,21 @@ impl Drop for Driver {
                 CFRelease(port.as_ptr());
             }
         }
+    }
+}
+
+fn frontmost_pid() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+}
+
+fn current_location() -> Option<NSPoint> {
+    let event = NonNull::new(unsafe { CGEventCreate(std::ptr::null_mut()) })?;
+    unsafe {
+        let point = CGEventGetLocation(event.as_ptr());
+        CFRelease(event.as_ptr());
+        Some(point)
     }
 }
 
@@ -431,6 +548,7 @@ extern "C" fn receive(_: Ref, kind: u32, event: Ref, context: Ref) -> Ref {
         return event;
     };
     if kind == u32::MAX || kind == u32::MAX - 1 {
+        finish(state);
         state.held.borrow_mut().clear();
         state.suppressed.borrow_mut().clear();
         if let Some(port) = state.port.get() {
@@ -441,8 +559,23 @@ extern "C" fn receive(_: Ref, kind: u32, event: Ref, context: Ref) -> Ref {
     if event.is_null() || integer(event, SOURCE_USER_DATA) == TAG {
         return event;
     }
+    if POINTER_EVENTS.contains(&kind) {
+        if state.timer.borrow().is_some()
+            && (DRAG_EVENTS.contains(&kind)
+                || state
+                    .motion
+                    .borrow()
+                    .interrupts(unsafe { CGEventGetLocation(event) }, Instant::now()))
+        {
+            finish(state);
+        }
+        return event;
+    }
     let flags = unsafe { CGEventGetFlags(event) };
     if kind != WHEEL {
+        if BUTTON_EVENTS.contains(&kind) || kind == FLAGS_CHANGED {
+            finish(state);
+        }
         return receive_button(state, kind, event, flags);
     }
     let (pid, app) = active_app(event);
@@ -452,9 +585,10 @@ extern "C" fn receive(_: Ref, kind: u32, event: Ref, context: Ref) -> Ref {
     };
     let held = state.held.borrow();
     let active = |key: Option<Trigger>| {
-        key.is_some_and(|trigger| {
-        held.contains(&trigger) || matches!(trigger, Trigger::Key(code) if modifier_for(code).is_some_and(|mask| flags & mask != 0))
-    })
+        key.is_some_and(|trigger| match trigger {
+            Trigger::Key(code) if modifier_for(code).is_some() => modifier_active(code, flags),
+            _ => held.contains(&trigger),
+        })
     };
     let packet = Scroll {
         deltas: std::array::from_fn(|axis| {
@@ -501,17 +635,21 @@ extern "C" fn receive(_: Ref, kind: u32, event: Ref, context: Ref) -> Ref {
         let location = unsafe { CGEventGetLocation(event) };
         let rebased = {
             let motion = state.motion.borrow();
-            motion.pid != pid || motion.phase != settings.trackpad
+            motion.pid != pid
+                || motion.phase != settings.trackpad
+                || motion.interrupts(location, Instant::now())
         };
         if rebased {
             finish(state);
         }
         let mut motion = state.motion.borrow_mut();
-        motion.location = location;
+        motion.anchor = location;
+        motion.last_wheel = Some(Instant::now());
         motion.flags = flags;
         motion.duration = settings.duration;
         motion.phase = settings.trackpad;
         motion.pid = pid;
+        motion.focused_pid = frontmost_pid();
         for (pending, delta) in motion.remaining.iter_mut().zip(output.smooth) {
             if delta != 0. && pending.signum() != delta.signum() {
                 *pending = 0.;
@@ -522,6 +660,28 @@ extern "C" fn receive(_: Ref, kind: u32, event: Ref, context: Ref) -> Ref {
         start_timer(state);
     }
     if wrote { event } else { std::ptr::null_mut() }
+}
+
+fn modifier_active(code: u16, flags: u64) -> bool {
+    let sided = match code {
+        54 => (0x10, 0x18),
+        55 => (0x08, 0x18),
+        56 => (0x02, 0x06),
+        60 => (0x04, 0x06),
+        58 => (0x20, 0x60),
+        61 => (0x40, 0x60),
+        59 => (0x01, 0x2001),
+        62 => (0x2000, 0x2001),
+        _ => (0, 0),
+    };
+    modifier_for(code).is_some_and(|mask| {
+        flags & mask != 0
+            && if flags & sided.1 != 0 {
+                flags & sided.0 != 0
+            } else {
+                unsafe { CGEventSourceKeyState(0, code) }
+            }
+    })
 }
 
 fn receive_button(state: &State, kind: u32, event: Ref, flags: u64) -> Ref {
@@ -542,7 +702,9 @@ fn receive_button(state: &State, kind: u32, event: Ref, flags: u64) -> Ref {
     let modifier = key && modifier_for(code).is_some();
     let down = match kind {
         KEY_DOWN | 1 | 3 | 25 => true,
-        FLAGS_CHANGED => modifier_for(code).is_some_and(|mask| flags & mask != 0),
+        FLAGS_CHANGED => {
+            modifier_for(code).is_some_and(|_| unsafe { CGEventSourceKeyState(0, code) })
+        }
         _ => false,
     };
     if !down {
@@ -572,7 +734,7 @@ fn receive_button(state: &State, kind: u32, event: Ref, flags: u64) -> Ref {
     let action = state.settings.borrow().binding(&app, trigger).cloned();
     if let Some(action) = action {
         state.suppressed.borrow_mut().insert(trigger);
-        actions::execute(action);
+        actions::execute(action, &state.event_source);
         std::ptr::null_mut()
     } else {
         event
@@ -584,7 +746,8 @@ fn maybe_record(state: &State, trigger: Trigger, flags: u64, modifier: bool) -> 
     let Some(active) = request.as_ref() else {
         return false;
     };
-    if active.expires < epoch() {
+    if active.expires <= epoch() || Some(active.owner) != frontmost_pid() {
+        state.consumed_record.set(Some(active.id));
         request.take();
         return false;
     }
@@ -595,18 +758,23 @@ fn maybe_record(state: &State, trigger: Trigger, flags: u64, modifier: bool) -> 
         return false;
     }
     if trigger == Trigger::Key(53) {
+        state.recording_result.replace(Some(Recorded {
+            id: active.id,
+            trigger: None,
+            flags: 0,
+        }));
         state.consumed_record.set(Some(active.id));
         request.take();
-        return false;
+        return true;
     }
     let result = Recorded {
         id: active.id,
-        trigger,
+        trigger: Some(trigger),
         flags,
     };
     state.consumed_record.set(Some(active.id));
     request.take();
-    let _ = store::write_json(&state.store.data.join("mouse-recorded.json"), &result);
+    state.recording_result.replace(Some(result));
     !modifier
 }
 
@@ -626,20 +794,25 @@ fn start_input_timer(state: &State) {
 }
 
 fn update_hid(state: &State) {
+    if let Some(result) = state.recording_result.take() {
+        let _ = store::write_json(&state.store.data.join("mouse-recorded.json"), &result);
+    }
     let mut worker = state.logitech.borrow_mut();
     let Some(worker) = worker.as_mut() else {
         return;
     };
-    let app = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication();
+    let pid = app.as_ref().map(|app| app.processIdentifier());
+    let app = app
         .and_then(|app| app.bundleIdentifier())
         .map(|id| id.to_string())
         .unwrap_or_default();
     let settings = state.settings.borrow();
-    let recording =
-        state.recording.borrow().as_ref().is_some_and(|request| {
-            request.expires >= epoch() && request.kind == RecordKind::Trigger
-        });
+    let recording = state.recording.borrow().as_ref().is_some_and(|request| {
+        request.expires > epoch()
+            && Some(request.owner) == pid
+            && request.kind == RecordKind::Trigger
+    });
     let mut controls = BTreeSet::new();
     if let Some(effective) = settings.effective(&app) {
         let profile = settings.profiles.get(app.as_str());
@@ -661,6 +834,7 @@ fn update_hid(state: &State) {
             }
         }
     }
+    drop(settings);
     worker.select(logitech::Selection {
         recording,
         controls,
@@ -673,10 +847,11 @@ fn update_hid(state: &State) {
         for &code in pressed.difference(&previous) {
             let trigger = Trigger::Logitech(code);
             state.held.borrow_mut().insert(trigger);
-            if !maybe_record(state, trigger, 0, false)
-                && let Some(action) = settings.binding(&app, trigger).cloned()
-            {
-                actions::execute(action);
+            if !maybe_record(state, trigger, 0, false) {
+                let action = state.settings.borrow().binding(&app, trigger).cloned();
+                if let Some(action) = action {
+                    actions::execute(action, &state.event_source);
+                }
             }
         }
         *previous = pressed;
@@ -702,6 +877,13 @@ fn start_timer(state: &State) {
 
 fn emit(state: &State) {
     let mut motion = state.motion.borrow_mut();
+    if current_location().is_none_or(|pointer| motion.interrupts(pointer, Instant::now()))
+        || (motion.focused_pid.is_some() && frontmost_pid() != motion.focused_pid)
+    {
+        drop(motion);
+        finish(state);
+        return;
+    }
     let (x, y) = motion.frame();
     if x == 0 && y == 0 {
         drop(motion);
@@ -715,7 +897,7 @@ fn emit(state: &State) {
     } else {
         1
     };
-    post_scroll(x, y, phase, motion.location, motion.flags);
+    post_scroll(&state.event_source, x, y, phase, motion.flags);
     motion.sent = true;
 }
 
@@ -725,22 +907,21 @@ fn finish(state: &State) {
     }
     let motion = state.motion.take();
     if motion.phase && motion.sent {
-        post_scroll(0, 0, 4, motion.location, motion.flags);
+        post_scroll(&state.event_source, 0, 0, 4, motion.flags);
     }
 }
 
-fn post_scroll(x: i32, y: i32, phase: i64, location: NSPoint, flags: u64) {
+fn post_scroll(source: &EventSource, x: i32, y: i32, phase: i64, flags: u64) {
     unsafe {
-        let event = CGEventCreateScrollWheelEvent2(std::ptr::null_mut(), 0, 2, y, x, 0);
+        let event = CGEventCreateScrollWheelEvent2(source.as_ptr(), 0, 2, y, x, 0);
         if event.is_null() {
             return;
         }
         CGEventSetIntegerValueField(event, SOURCE_USER_DATA, TAG);
         CGEventSetIntegerValueField(event, CONTINUOUS, 1);
         CGEventSetIntegerValueField(event, PHASE, phase);
-        CGEventSetLocation(event, location);
         CGEventSetFlags(event, flags);
-        CGEventPost(1, event);
+        CGEventPost(SESSION_TAP, event);
         CFRelease(event);
     }
 }
@@ -767,6 +948,41 @@ mod tests {
             phase: 0,
             momentum: 0,
             inverted: is_inverted,
+        }
+    }
+
+    #[test]
+    fn scroll_tail_is_cancelled_by_pointer_motion_and_expiry() {
+        let start = Instant::now();
+        let motion = Motion {
+            anchor: NSPoint::new(170., 820.),
+            last_wheel: Some(start),
+            duration: 3.5,
+            ..Motion::default()
+        };
+        assert!(!motion.interrupts(NSPoint::new(171., 821.), start + Duration::from_millis(50)));
+        assert!(motion.interrupts(NSPoint::new(173., 820.), start + Duration::from_millis(50)));
+        assert!(motion.interrupts(motion.anchor, start + Duration::from_millis(400)));
+        assert!(!Motion::default().interrupts(motion.anchor, start));
+    }
+
+    #[test]
+    fn phased_events_and_direction_only_never_enqueue_scroll_frames() {
+        let mut preferences = Mouse::default();
+        preferences.windows_direction_only();
+        let settings = preferences.effective("").unwrap();
+        let output = wheel(true)
+            .translate(settings, false, false, false)
+            .unwrap();
+        assert_eq!(output.smooth, [0.; 2]);
+        assert_eq!(output.immediate[1].points, 10.);
+        for (phase, momentum) in [(1, 0), (0, 2)] {
+            let event = Scroll {
+                phase,
+                momentum,
+                ..wheel(true)
+            };
+            assert!(event.translate(settings, false, false, false).is_none());
         }
     }
 
